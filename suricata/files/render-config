@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+export LC_ALL=C
+[ "$#" -ge 3 ] || { echo 'usage: render-config HOME_NET THREADS INTERFACE...' >&2; exit 2; }
+home_net=$1
+threads=$2
+shift 2
+[ "${#home_net}" -le 1024 ] && printf '%s\n' "$home_net" | grep -Eq '^[0-9a-fA-F:./,]+$' || exit 2
+case "$threads" in 1|2|3|4) ;; *) exit 2 ;; esac
+[ "$#" -le 8 ] || exit 2
+seen=' '
+for iface do
+	case "$iface" in ''|.|..|*[!a-zA-Z0-9_.:-]*) exit 2 ;; esac
+	[ "${#iface}" -le 15 ] || exit 2
+	case "$seen" in *" $iface "*) exit 2 ;; esac
+	seen="$seen$iface "
+done
+config_dir=${SURICATA_CONFIG_DIR:-/etc/suricata}
+rule_dir=${SURICATA_RULE_DIR:-$config_dir/rules}
+rule_name=${SURICATA_RULE_NAME:-test.rules}
+classification=${SURICATA_CLASSIFICATION:-$config_dir/classification.config}
+reference=${SURICATA_REFERENCE:-$config_dir/reference.config}
+threshold=${SURICATA_THRESHOLD:-$config_dir/threshold.config}
+log_dir=${SURICATA_LOG_DIR:-/tmp/suricata/log}
+for path in "$rule_dir" "$classification" "$reference" "$threshold" "$log_dir"; do
+    case "$path" in /*) ;; *) exit 2;; esac
+    case "$path" in *[!a-zA-Z0-9_./-]*) exit 2;; esac
+done
+case "$rule_name" in test.rules|suricata.rules) ;; *) exit 2;; esac
+sed -e "s|^default-log-dir:.*|default-log-dir: $log_dir|" \
+    -e "s|^default-rule-path:.*|default-rule-path: $rule_dir|" \
+    -e "s|^  - test.rules$|  - $rule_name|" \
+    -e "s|^classification-file:.*|classification-file: $classification|" \
+    -e "s|^reference-config-file:.*|reference-config-file: $reference|" \
+    -e "s|^threshold-file:.*|threshold-file: $threshold|" \
+    "${SURICATA_TEMPLATE:-$config_dir/suricata.yaml}"
+cat <<EOF
+vars:
+  address-groups:
+    HOME_NET: "[$home_net]"
+    EXTERNAL_NET: "!\$HOME_NET"
+    HTTP_SERVERS: "\$HOME_NET"
+    SMTP_SERVERS: "\$HOME_NET"
+    SQL_SERVERS: "\$HOME_NET"
+    DNS_SERVERS: "\$HOME_NET"
+    TELNET_SERVERS: "\$HOME_NET"
+    AIM_SERVERS: "\$EXTERNAL_NET"
+    DC_SERVERS: "\$HOME_NET"
+    DNP3_SERVER: "\$HOME_NET"
+    DNP3_CLIENT: "\$HOME_NET"
+    MODBUS_SERVER: "\$HOME_NET"
+    MODBUS_CLIENT: "\$HOME_NET"
+    ENIP_SERVER: "\$HOME_NET"
+    ENIP_CLIENT: "\$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: "1521"
+    SSH_PORTS: "22"
+    DNP3_PORTS: "20000"
+    MODBUS_PORTS: "502"
+    FILE_DATA_PORTS: "[\$HTTP_PORTS,110,143]"
+    FTP_PORTS: "21"
+    GENEVE_PORTS: "6081"
+    VXLAN_PORTS: "4789"
+    TEREDO_PORTS: "3544"
+af-packet:
+EOF
+cluster=90
+for iface do
+	cat <<EOF
+  - interface: "$iface"
+    threads: $threads
+    cluster-id: $cluster
+    cluster-type: cluster_flow
+    use-mmap: yes
+    tpacket-v3: yes
+    ring-size: 1024
+    block-size: 131072
+    defrag: yes
+    disable-promisc: yes
+EOF
+	cluster=$((cluster + 1))
+done

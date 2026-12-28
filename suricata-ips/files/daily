@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -u
+status_file=/etc/suricata/ips/update-status.json
+valid_epoch() {
+	# Reject malformed, oversized and noncanonical values before shell arithmetic.
+	case "$1" in ''|*[!0-9]*|0[0-9]*) return 1;; esac
+	[ "${#1}" -le 10 ]
+}
+delay=60
+while :; do
+	sleep "$delay" || exit 1
+	delay=3600
+	[ "$(uci -q get suricata_ips.main.enabled)" = 1 ] || continue
+	[ "$(uci -q get suricata_ips.main.auto_update)" = 1 ] || continue
+	if [ -e "$status_file" ]; then
+		last_success=$(jsonfilter -i "$status_file" -e '@.last_success' 2>/dev/null || true)
+		last_attempt=$(jsonfilter -i "$status_file" -e '@.last_attempt' 2>/dev/null || true)
+	else
+		# No status yet: allow the first update after the normal startup delay.
+		last_success=0 last_attempt=0
+	fi
+	now=$(date +%s)
+	if ! valid_epoch "$now" || [ "$now" -lt 1700000000 ]; then
+		logger -t suricata-ips 'Rule update deferred: system clock is not ready'
+		continue
+	fi
+	if ! valid_epoch "$last_success" || ! valid_epoch "$last_attempt" ||
+	   [ "$last_success" -gt "$now" ] || [ "$last_attempt" -gt "$now" ]; then
+		logger -t suricata-ips 'Rule update deferred: invalid or future update timestamp'
+		continue
+	fi
+	# Freshness follows success; a failed attempt only imposes the retry cooldown.
+	[ "$((now-last_success))" -ge 86400 ] || continue
+	[ "$((now-last_attempt))" -ge 3600 ] || continue
+	/usr/libexec/suricata-ips/update || logger -t suricata-ips 'Daily rule update failed; retained previous rules'
+done

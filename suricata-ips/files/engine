@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+. "${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}/common"
+ulimit -c 0
+ulimit -v 262144
+exec suricata -q "$IPS_QUEUE" --init-errors-fatal -c "$IPS_RUN/active.yaml" --pidfile "$IPS_RUN/engine.pid"

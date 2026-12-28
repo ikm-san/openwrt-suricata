@@ -1,0 +1,10 @@
+config ips 'main'
+	option enabled '0'
+	option auto_update '1'
+	option policy 'balanced'
+	list lan_interface 'br-lan'
+	list uplink_network 'wan'
+	list uplink_network 'wan6'
+	# Add the actual logical tunnel network, e.g. wanmap, when required.
+	# An empty client_ipv4 covers every client on the selected LAN interfaces.
+	option client_ipv4 ''

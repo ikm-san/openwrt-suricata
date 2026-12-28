@@ -1,0 +1,13 @@
+/records/
+/internal/
+/downloads/
+/output/
+__pycache__/
+*.py[cod]
+*.pcap
+*.pcapng
+*.log
+.env
+.env.*
+*.key
+*.pem

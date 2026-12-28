@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+. "${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}/common"
+. /usr/share/libubox/jshn.sh
+enabled=$(uci -q get suricata_ips.main.enabled || echo 0)
+health=$(jsonfilter -i "$IPS_RUN/state.json" -e '@.state' 2>/dev/null || echo stopped)
+checked=$(jsonfilter -i "$IPS_RUN/state.json" -e '@.checked' 2>/dev/null || echo 0)
+# Read one receipt snapshot so a concurrent update cannot mix its fields.
+receipt=$(cat "$IPS_STORE/update-status.json" 2>/dev/null || true)
+last=$(jsonfilter -s "$receipt" -e '@.last_success' 2>/dev/null || echo 0)
+error=$(jsonfilter -s "$receipt" -e '@.error' 2>/dev/null || true)
+fresh_generation=$(jsonfilter -s "$receipt" -e '@.generation' 2>/dev/null || true)
+[ ! -e "$IPS_RUN/stopped" ] || health=stopped
+now=$(date +%s)
+numeric "$checked" || checked=0
+numeric "$last" || last=0
+active=0
+if [ "$enabled" = 1 ] && [ "$health" = active ] && [ "$((now-checked))" -le 15 ] && [ "$now" -ge "$checked" ] && engine_pid; then
+	if grep -q '^ *4242 ' /proc/net/netfilter/nfnetlink_queue && nft list table inet "$IPS_TABLE" 2>/dev/null | grep -Fq 'comment "suricata-ips-managed-v1"'; then active=1; fi
+fi
+rss=0
+# engine_pid sets pid after verifying the owned process.
+# shellcheck disable=SC2154
+if engine_pid; then rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status"); fi
+# The running preparation records its immutable generation, which may differ
+# from the selected pointer during an activation or rollback.
+loaded=0 policy_count=0 blocking=0 running=0
+if engine_pid; then
+	running=1
+	gen=$(cat "$IPS_RUN/generation" 2>/dev/null || true)
+else
+	gen=$(readlink -f "$IPS_STORE/current" 2>/dev/null || true)
+fi
+case "$gen" in
+	"$IPS_STORE"/generations/*)
+		count=$(jsonfilter -i "$gen/metadata.json" -e '@.rules_count' 2>/dev/null || true)
+		drops=$(jsonfilter -i "$gen/metadata.json" -e '@.drop_rules' 2>/dev/null || true)
+		if printf '%s %s\n' "$count" "$drops" | awk 'NR!=1 || NF!=2 || $1!~/^[1-9][0-9]*$/ || length($1)>4 || $1>9800 || $2!~/^(0|[1-9][0-9]*)$/ || length($2)>4 || $2>1024 || $2>$1 {exit 1}'; then
+			policy_count=$count blocking=$drops
+			[ "$running" = 0 ] || loaded=$count
+		fi;;
+esac
+# A receipt for a newly selected generation says nothing about an older engine
+# still running during activation or rollback. Never label that engine fresh.
+fresh=0
+case "$gen" in
+    "$IPS_STORE"/generations/*)
+        if [ -n "$fresh_generation" ] && [ "$fresh_generation" = "${gen##*/}" ] &&
+           [ "$last" -gt 0 ] && [ "$now" -ge "$last" ] &&
+           [ "$((now-last))" -le 172800 ]; then fresh=1; fi;;
+esac
+protected=0
+[ "$active" = 1 ] && [ "$fresh" = 1 ] && protected=1
+coverage='Selected signatures on configured routed LAN/uplink paths'
+if [ "$active" = 1 ] && [ "$(jsonfilter -i "$IPS_RUN/scope.json" -e '@.inspect_router_dns' 2>/dev/null)" = 1 ]; then
+	coverage="$coverage and configured LAN DNS requests/replies to this router"
+fi
+json_init
+json_add_boolean enabled "$enabled"
+json_add_boolean inspection_active "$active"
+json_add_boolean selected_protection_active "$protected"
+json_add_boolean rules_fresh "$fresh"
+json_add_string health "$health"
+json_add_string coverage "$coverage"
+json_add_int last_successful_rule_update "$last"
+json_add_string update_error "$error"
+json_add_int resident_memory_kib "${rss:-0}"
+json_add_int rules_loaded "$loaded"
+json_add_int policy_rule_count "$policy_count"
+json_add_int blocking_rules "$blocking"
+json_add_string event_log '/tmp/suricata-ips/log/eve-*.json'
+json_dump

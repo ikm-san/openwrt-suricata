@@ -1,0 +1,175 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -e
+. "${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}/common"
+. /lib/functions.sh
+. /lib/functions/network.sh
+config_load suricata_ips
+config_get_bool enabled main enabled 0
+[ "$enabled" = 1 ] || exit 2
+config_get policy main policy balanced
+config_get memory_profile main memory_profile standard
+configure_memory_profile "$memory_profile" || exit 1
+[ "$policy" = balanced ] || { logger -t suricata-ips 'Unsupported policy'; exit 1; }
+# rc.common stop may return before the old owned process has exited.
+for attempt in $(seq 1 20); do
+ [ -n "$(pidof suricata || true)" ] || break
+ [ -e "$IPS_RUN/stopped" ] && engine_pid || break
+ sleep 1
+done
+[ -z "$(pidof suricata || true)" ] || { logger -t suricata-ips 'Another Suricata instance is running'; exit 1; }
+[ -z "$(cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null)" ] || exit 1
+# Do not silently inspect a fraction of flows when flow offload is configured.
+for option in flow_offloading flow_offloading_hw; do
+	[ "$(uci -q get firewall.@defaults[0].$option || true)" != 1 ] || exit 1
+done
+! nft list ruleset | grep -qE 'flowtable|flow (add|offload)' || exit 1
+gen=$(readlink -f "$IPS_STORE/current")
+case "$gen" in "$IPS_STORE"/generations/*) ;; *) exit 1;; esac
+[ -f "$gen/metadata.json" ] && [ -f "$gen/suricata.rules" ] || exit 1
+[ "$(jsonfilter -i "$gen/metadata.json" -e '@.schema')" = 1 ] || exit 1
+rules_count=$(jsonfilter -i "$gen/metadata.json" -e '@.rules_count')
+drop_rules=$(jsonfilter -i "$gen/metadata.json" -e '@.drop_rules')
+printf '%s %s\n' "$rules_count" "$drop_rules" | awk 'NR!=1 || NF!=2 || $1!~/^[1-9][0-9]*$/ || length($1)>4 || $1>9800 || $2!~/^(0|[1-9][0-9]*)$/ || length($2)>4 || $2>1024 || $2>$1 {exit 1}' || exit 1
+if [ "$rules_count" -gt 5000 ]; then
+ config_get mpm_algorithm main mpm_algorithm ac
+ [ "$memory_profile" = extended ] && [ "$mpm_algorithm" = ac-ks ] || exit 1
+fi
+[ "$(wc -c < "$gen/suricata.rules")" -le 8388608 ] || exit 1
+# Confirm action counts before validation; the strict engine summary confirms load.
+awk -v expected="$rules_count" -v drops="$drop_rules" '
+ /^[ \t]*(#|$)/ {next}
+ /^alert / {n++; next}
+ /^drop / {n++; d++; next}
+ {bad=1; exit}
+ END {if(bad || n!=expected || d!=drops)exit 1}
+' "$gen/suricata.rules" || exit 1
+[ "$(sha256sum "$gen/suricata.rules" | cut -d ' ' -f 1)" = "$(jsonfilter -i "$gen/metadata.json" -e '@.rules_sha256')" ] || exit 1
+umask 077
+mkdir -p "$IPS_RUN/log" "$IPS_RUN/check"
+if ! grep -qs "^suricata-ips-log $IPS_RUN/log tmpfs " /proc/mounts; then
+	mount -t tmpfs -o size=8m,mode=0700,nosuid,nodev,noexec suricata-ips-log "$IPS_RUN/log"
+fi
+prepare_fail() {
+ logger -t suricata-ips "$1" || true
+ printf '%s\n' "$1" >&2
+ exit 1
+}
+monotonic() { cut -d. -f1 /proc/uptime; }
+admission_start=$(monotonic)
+memory_number "$admission_start" || prepare_fail invalid_monotonic_time
+admission_last=$admission_start
+while :; do
+ now=$(monotonic)
+ available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+ memory_number "$now" && memory_number "$available" &&
+  [ "$now" -ge "$admission_last" ] || prepare_fail invalid_memory_sample
+ [ "$((now-admission_start))" -le 15 ] || prepare_fail startup_memory_low
+ [ "$available" -lt 327680 ] || break
+ [ "$((now-admission_start))" -lt 15 ] || prepare_fail startup_memory_low
+ admission_last=$now
+ sleep 1
+done
+"$IPS_LIB/render" "$gen" "$IPS_RUN/active.yaml" "$IPS_RUN/log"
+validation_child='' validation_launching=0
+stop_validation() {
+ # $! covers a signal delivered immediately after launch but before assignment.
+ [ "$validation_launching" != 1 ] || validation_child=${validation_child:-$!}
+ if [ -n "$validation_child" ]; then
+  kill -KILL "$validation_child" 2>/dev/null || true
+  wait "$validation_child" 2>/dev/null || true
+  validation_child=''
+ fi
+}
+trap 'result=$?; trap - EXIT; stop_validation; exit "$result"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+validation_start=$(monotonic)
+memory_number "$validation_start" || prepare_fail invalid_monotonic_time
+validation_last=$validation_start
+validation_launching=1
+(ulimit -c 0 && ulimit -v 262144 && ulimit -f 1024 || exit 1
+ exec suricata -T -v --init-errors-fatal -c "$IPS_RUN/active.yaml" -l "$IPS_RUN/check") > "$IPS_RUN/validation.log" 2>&1 &
+validation_child=$!
+validation_launching=0
+while kill -0 "$validation_child" 2>/dev/null; do
+ rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$validation_child/status" 2>/dev/null) || rss=''
+ if ! memory_number "$rss"; then
+  # A completed child may briefly remain visible before wait() reaps it.
+  if ! kill -0 "$validation_child" 2>/dev/null ||
+     grep -qE '^State:[[:space:]]+[ZX]' "/proc/$validation_child/status" 2>/dev/null; then break; fi
+  prepare_fail invalid_validation_sample
+ fi
+ available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+ now=$(monotonic)
+ memory_number "$available" && memory_number "$now" &&
+  [ "$now" -ge "$validation_last" ] || prepare_fail invalid_validation_sample
+ [ "$rss" -le "$IPS_ENGINE_RSS_MAX_KIB" ] || prepare_fail validation_memory_limit
+ [ "$available" -ge "$IPS_MEMORY_CRITICAL_KIB" ] || prepare_fail validation_memory_low
+ [ "$((now-validation_start))" -lt 120 ] || prepare_fail validation_timeout
+ validation_last=$now
+ # BusyBox sleep on the target accepts whole seconds; timeout provides the
+ # previously checked short sampling interval without assuming fractional sleep.
+ delay_result=0
+ timeout 0.1 sleep 1 || delay_result=$?
+ [ "$delay_result" = 124 ] || prepare_fail validation_monitor_failed
+done
+validation_result=0
+wait "$validation_child" || validation_result=$?
+validation_child=''
+[ "$validation_result" = 0 ] || prepare_fail validation_failed
+validation_end=$(monotonic)
+memory_number "$validation_end" && [ "$validation_end" -ge "$validation_last" ] || prepare_fail invalid_validation_sample
+[ "$((validation_end-validation_start))" -lt 120 ] || prepare_fail validation_timeout
+trap - EXIT HUP INT TERM
+[ "$(grep -c "rule files processed\. $rules_count rules successfully loaded, 0 rules failed, 0 rules skipped" "$IPS_RUN/validation.log")" -eq 1 ]
+[ "$(grep -c 'rule files processed\.' "$IPS_RUN/validation.log")" -eq 1 ]
+! grep -Ei 'flowbit.*checked.*not set' "$IPS_RUN/validation.log" || prepare_fail unresolved_flowbit
+lan='' wan=''
+add_lan() { safe_iface "$1" && [ -e "/sys/class/net/$1/ifindex" ] || return 1; lan="$lan $1"; }
+add_wan() {
+	safe_iface "$1" || return 1
+	dev=''
+	network_get_device dev "$1" || return 0
+	safe_iface "$dev" && [ -e "/sys/class/net/$dev/ifindex" ] || return 0
+	case " $lan " in *" $dev "*) return 1;; esac
+	case " $wan " in *" $dev "*) ;; *) wan="$wan $dev";; esac
+}
+config_list_foreach main lan_interface add_lan
+config_list_foreach main uplink_network add_wan
+[ -n "$lan" ] && [ -n "$wan" ] || exit 1
+config_get_bool inspect_router_dns main inspect_router_dns 0
+config_get client main client_ipv4 ''
+if [ -n "$client" ]; then
+	printf '%s\n' "$client" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1}' || exit 1
+fi
+{
+	printf 'add table inet %s { comment "suricata-ips-managed-v1"; }\n' "$IPS_TABLE"
+	printf 'add chain inet %s forward { type filter hook forward priority 100; policy accept; }\n' "$IPS_TABLE"
+	for inside in $lan; do
+		for outside in $wan; do
+			out_scope='' in_scope=''
+			[ -z "$client" ] || { out_scope="ip saddr $client"; in_scope="ip daddr $client"; }
+			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s counter queue num %s bypass\n' "$IPS_TABLE" "$inside" "$outside" "$out_scope" "$IPS_QUEUE"
+			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s counter queue num %s bypass\n' "$IPS_TABLE" "$outside" "$inside" "$in_scope" "$IPS_QUEUE"
+		done
+	done
+	if [ "$inspect_router_dns" = 1 ]; then
+		printf 'add chain inet %s input { type filter hook input priority 100; policy accept; }\n' "$IPS_TABLE"
+		printf 'add chain inet %s output { type filter hook output priority 100; policy accept; }\n' "$IPS_TABLE"
+		for inside in $lan; do
+			request_scope='' reply_scope=''
+			[ -z "$client" ] || { request_scope="ip saddr $client"; reply_scope="ip daddr $client"; }
+			for protocol in udp tcp; do
+				printf 'add rule inet %s input iifname "%s" %s %s dport 53 counter queue num %s bypass\n' "$IPS_TABLE" "$inside" "$request_scope" "$protocol" "$IPS_QUEUE"
+				printf 'add rule inet %s output oifname "%s" %s %s sport 53 counter queue num %s bypass\n' "$IPS_TABLE" "$inside" "$reply_scope" "$protocol" "$IPS_QUEUE"
+			done
+		done
+	fi
+} > "$IPS_RUN/queue.nft"
+nft -c -f "$IPS_RUN/queue.nft"
+printf '%s\n' "$gen" > "$IPS_RUN/generation"
+printf '{"lan":"%s","uplinks":"%s","client_ipv4":"%s","inspect_router_dns":%s}\n' "$lan" "$wan" "$client" "$inspect_router_dns" > "$IPS_RUN/scope.json"
+rm -f "$IPS_RUN/stopped" "$IPS_RUN/engine.pid"
+state starting

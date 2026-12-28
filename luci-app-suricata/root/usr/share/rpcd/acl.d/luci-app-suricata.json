@@ -1,0 +1,13 @@
+{
+  "luci-app-suricata": {
+    "description": "Manage Suricata protection and view security events",
+    "read": {
+      "ubus": { "luci.suricata": ["status", "events"] },
+      "uci": ["suricata_ips"]
+    },
+    "write": {
+      "ubus": { "luci.suricata": ["update"] },
+      "uci": ["suricata_ips"]
+    }
+  }
+}

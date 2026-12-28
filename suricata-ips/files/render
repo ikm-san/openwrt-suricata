@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -e
+[ "$#" = 3 ] || exit 64
+gen=$1 config=$2 logs=$3
+for path in "$gen" "$config" "$logs"; do
+	case "$path" in /*) ;; *) exit 1;; esac
+	case "$path" in *[!a-zA-Z0-9_./-]*) exit 1;; esac
+done
+. /lib/functions.sh
+config_load suricata_ips
+config_get matcher main mpm_algorithm ac
+case "$matcher" in ac|ac-ks) ;; *) exit 1;; esac
+workers=1
+config_get workers main inspection_workers 1
+case "$workers" in 1|2|3|4) ;; *) exit 1;; esac
+cores=$(awk '/^processor[[:space:]]*:/ {n++} END {print n+0}' /proc/cpuinfo)
+[ "$workers" -le "$cores" ] || exit 1
+config_get home main home_net '192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,fc00::/7,fe80::/10'
+# Add the actual connected global IPv6 LAN networks at each start/reload.
+append_lan_prefixes() {
+	case "$1" in ''|*[!a-zA-Z0-9_.:-]*) return 1;; esac
+	for prefix in $(ip -6 route show dev "$1" proto kernel 2>/dev/null | awk '$1 ~ /:/ && $1 ~ /\// && $1 !~ /^fe80:/ {print $1}'); do
+		case "$prefix" in *[!0-9a-fA-F:/]*) return 1;; esac
+		home="$home,$prefix"
+	done
+}
+config_list_foreach main lan_interface append_lan_prefixes
+SURICATA_RULE_DIR="$gen" SURICATA_RULE_NAME=suricata.rules \
+ SURICATA_CLASSIFICATION="$gen/classification.config" SURICATA_REFERENCE="$gen/reference.config" \
+ SURICATA_LOG_DIR="$logs" /usr/libexec/suricata/render-config "$home" 1 br-lan > "$config.new"
+sed -e "s/^mpm-algo: ac$/mpm-algo: $matcher/" -e 's/^  inline: no/  inline: yes\n  midstream: true\n  midstream-policy: pass-flow\n  drop-invalid: no/' -e 's/^  interval: 60/  interval: 10/' "$config.new" > "$config"
+rm -f "$config.new"
+cat >> "$config" <<'EOF'
+nfq:
+  mode: accept
+  fail-open: no
+exception-policy: pass-packet
+EOF
+
+# Reject excess packets while the listener is running. Passing them ahead
+# of queued packets would skip inspection and reorder TCP. The nftables
+# bypass flag still protects connectivity when the listener is absent.
+# Autofp hashes complete flows to inspection workers.
+if [ "$workers" -gt 1 ]; then
+        sed -i 's/^runmode: workers$/runmode: autofp/' "$config"
+        cat >> "$config" <<EOF
+threading:
+  set-cpu-affinity: yes
+  cpu-affinity:
+    management-cpu-set:
+      cpu: [ "all" ]
+      mode: balanced
+    receive-cpu-set:
+      cpu: [ "all" ]
+      mode: balanced
+    worker-cpu-set:
+      cpu: [ "all" ]
+      mode: balanced
+      threads: $workers
+    verdict-cpu-set:
+      cpu: [ "all" ]
+      mode: balanced
+EOF
+fi

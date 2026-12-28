@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+.suricata-dashboard .suricata-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	flex-wrap: wrap;
+}
+.suricata-dashboard .suricata-status {
+overflow-wrap: anywhere;
+margin: 1rem 0;
+line-height: 1.5;
+}
+.suricata-dashboard .suricata-status > strong:first-child { display: block; margin-bottom: .25rem; }
+.suricata-dashboard .suricata-cards { margin-bottom: 1rem; }
+.suricata-dashboard .suricata-card {
+display: grid;
+grid-template-columns: minmax(0, 17rem) minmax(0, 14rem) minmax(0, 1fr);
+gap: .25rem 1rem;
+padding: .6rem 0;
+border-bottom: 1px solid var(--border-color-low, #8884);
+overflow-wrap: anywhere;
+}
+.suricata-dashboard .suricata-value { font-weight: 600; }
+.suricata-dashboard .suricata-detail { color: var(--text-color-high, inherit); }
+@media (max-width: 700px) {
+.suricata-dashboard .suricata-card { grid-template-columns: 1fr 1fr; }
+.suricata-dashboard .suricata-value { text-align: end; }
+.suricata-dashboard .suricata-detail { grid-column: 1 / -1; font-size: .95em; }
+}
+.suricata-dashboard .suricata-actions { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.suricata-dashboard .suricata-scroll { overflow-x: auto; }
+.suricata-dashboard .suricata-events { width: 100%; border-collapse: collapse; }
+.suricata-dashboard .suricata-events th,
+.suricata-dashboard .suricata-events td { text-align: start; vertical-align: top; padding: .65rem; border-bottom: 1px solid #8884; }
+.suricata-dashboard .suricata-events .suricata-signature { min-width: 15rem; max-width: 28rem; overflow-wrap: anywhere; }
+.suricata-dashboard .suricata-events .suricata-address { min-width: 9rem; overflow-wrap: anywhere; }
+.suricata-dashboard .suricata-blocked { font-weight: 600; color: #b23432; }
+.suricata-dashboard details { margin: 1rem 0; }
+.suricata-dashboard details summary { cursor: pointer; }
+.suricata-dashboard .suricata-muted { opacity: .8; font-size: .9em; }
+@media (prefers-color-scheme: dark) {
+	.suricata-dashboard .suricata-blocked { color: #ff9693; }
+}
+.suricata-dashboard .suricata-actions .suricata-muted { flex: 1 1 17rem; }
+.suricata-dashboard .suricata-events td > div { min-width: 0; overflow-wrap: anywhere; }
+.suricata-dashboard .suricata-events td { white-space: normal; }
+.suricata-dashboard .suricata-events th { white-space: nowrap; }
+.suricata-dashboard :is(summary, button, input, select):focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+@media (max-width: 979px) {
+	.suricata-dashboard .suricata-events,
+	.suricata-dashboard .suricata-events tbody,
+	.suricata-dashboard .suricata-events tr { display: block; }
+	.suricata-dashboard .suricata-events thead {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
+	.suricata-dashboard .suricata-events tr { padding: .65rem 0; border-bottom: 1px solid #8884; }
+	.suricata-dashboard .suricata-events td {
+		display: block;
+		padding: .25rem 0;
+		max-width: none;
+		min-width: 0;
+		border: 0;
+	}
+	.suricata-dashboard .suricata-events td[data-label] {
+		display: grid;
+		grid-template-columns: minmax(0, 32%) minmax(0, 1fr);
+		gap: .65rem;
+	}
+	.suricata-dashboard .suricata-events td[data-label]::before {
+		content: attr(data-label);
+		color: inherit;
+		font-weight: 600;
+		overflow-wrap: anywhere;
+	}
+}
+
+/* Keep short action labels intact without constraining long signatures. */
+@media (min-width: 980px) {
+.suricata-dashboard .suricata-events td[data-label]:last-child > div { white-space: nowrap; }
+}
+#view:has(.suricata-dashboard) .cbi-page-actions {
+display: flex;
+flex-wrap: wrap;
+justify-content: flex-end;
+gap: .4em;
+}
+#view:has(.suricata-dashboard) .cbi-page-actions > * {
+flex: 0 0 auto;
+width: auto;
+min-width: max-content;
+}

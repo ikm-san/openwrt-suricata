@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-suricata 0.2.1\n"
+"Language: ja\n"
+"PO-Revision-Date: 2026-12-26 15:55+0900\n"
+"Language-Team: Japanese\n"
+"Last-Translator: Community maintainers\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "A signature update is already running."
+msgstr "シグネチャを更新中です。"
+
+msgid "Action"
+msgstr "処理"
+
+msgid "Alert-only loaded"
+msgstr "通知のみ"
+
+msgid "Alerted"
+msgstr "通知"
+
+msgid "Also inspect ordinary UDP and TCP DNS requests from the configured LAN interfaces and the router's replies."
+msgstr "対象の LAN からこのルーターへの通常の DNS 問い合わせ（UDP・TCP）と、その応答も検査します。"
+
+msgid "Another update attempt is temporarily rate-limited."
+msgstr "しばらく待ってから更新をやり直してください。"
+
+msgid "Automatic signature updates"
+msgstr "シグネチャの自動更新"
+
+msgid "Blocked"
+msgstr "遮断"
+
+msgid "Blocking signatures"
+msgstr "遮断対象"
+
+msgid "Check for updated ET Open signatures approximately every 24 hours. Failed updates retain the previous rules."
+msgstr "約 24 時間ごとに ET Open の更新を確認します。更新に失敗した場合は現在のルールを維持します。"
+
+msgid "Checking and validating signatures."
+msgstr "シグネチャを検証しています。"
+
+msgid "Configured"
+msgstr "設定数"
+
+msgid "Configured routed LAN traffic and DNS requests to this router are inspected."
+msgstr "対象の LAN とインターネット間の通信に加えて、このルーター宛ての DNS 問い合わせも検査します。"
+
+msgid "Coverage is unavailable while the service status cannot be read."
+msgstr "サービスの状態を取得できないため、検査範囲を表示できません。"
+
+msgid "Destination"
+msgstr "宛先"
+
+msgid "Enable IPS"
+msgstr "IPS を有効にする"
+
+msgid "Encrypted application contents are not decrypted. Traffic between devices on the same LAN may be outside routed inspection."
+msgstr "暗号化された通信の内容は復号しません。同じ LAN 内の機器同士の通信は検査されない場合があります。"
+
+msgid "Flow acceleration conflicts with complete inspection of the configured traffic."
+msgstr "フローオフロードが有効なため、対象の通信をすべて検査できません。"
+
+msgid "High"
+msgstr "高"
+
+msgid "Inspect LAN DNS to this router"
+msgstr "ルーター宛ての DNS 検査"
+
+msgid "Inspect configured routed LAN Internet traffic and block the selected high-confidence signatures."
+msgstr "対象の LAN とインターネット間の通信を検査し、遮断対象のシグネチャに一致した通信をブロックします。"
+
+msgid "Inspection coverage"
+msgstr "検査範囲"
+
+msgid "Inspection covers the configured routes between LAN and Internet interfaces."
+msgstr "設定された LAN とインターネット間の経路が検査対象です。"
+
+msgid "Inspection is bypassed because packets are waiting too long."
+msgstr "パケットの待ち時間が長いため、検査を一時停止しています。"
+
+msgid "Inspection is running, but signature freshness is not verified. Check the update status."
+msgstr "通信を検査中ですが、シグネチャが最新かどうかは不明です。更新状況を確認してください。"
+
+msgid "Inspection is stopped, starting or bypassed. An enabled setting alone does not confirm protection."
+msgstr "検査は停止中、起動中、または一時停止中です。設定がオンでも、保護が動作しているとは限りません。"
+
+msgid "Internet interfaces"
+msgstr "インターネット側インターフェース"
+
+msgid "LAN interfaces"
+msgstr "LAN 側インターフェース"
+
+msgid "Last successful update"
+msgstr "最終更新日時"
+
+msgid "Loaded signatures"
+msgstr "読み込み済み"
+
+msgid "Low"
+msgstr "低"
+
+msgid "Manage Suricata protection and view security events"
+msgstr "Suricata の保護設定とセキュリティイベントの表示"
+
+msgid "Medium"
+msgstr "中"
+
+msgid "No alerts in the recent event window."
+msgstr "最近のアラートはありません。"
+
+msgid "No update error reported"
+msgstr "更新エラーなし"
+
+msgid "Not yet recorded"
+msgstr "記録なし"
+
+msgid "Only recent events are kept in memory. Rebooting clears them."
+msgstr "直近のイベントだけをメモリに保存します。再起動すると消去されます。"
+
+msgid "Other clients and IPv6 are outside this inspection scope."
+msgstr "ほかのクライアントと IPv6 通信は検査対象外です。"
+
+msgid "Protection could not be verified. Refresh the page or check the service."
+msgstr "保護の状態を確認できませんでした。ページを再読み込みするか、サービスの状態を確認してください。"
+
+msgid "Protection disabled"
+msgstr "保護はオフです"
+
+msgid "Protection settings"
+msgstr "保護の設定"
+
+msgid "Protocol"
+msgstr "プロトコル"
+
+msgid "Recent events could not be read."
+msgstr "最近のイベントを取得できませんでした。"
+
+#, c-format
+msgid "Recent events shown: %s."
+msgstr "最近のイベントを %s 件表示しています。"
+
+msgid "Recent security events"
+msgstr "最近のセキュリティイベント"
+
+msgid "Refresh events"
+msgstr "イベントを再読み込み"
+
+msgid "Restricted to IPv4 client"
+msgstr "対象の IPv4 クライアント"
+
+msgid "Router available"
+msgstr "空きメモリ"
+
+msgid "Selected-rule protection active"
+msgstr "選択したルールで保護しています"
+
+msgid "Selected-rule protection · Emerging Threats Open"
+msgstr "選択したルールによる保護（Emerging Threats Open）"
+
+msgid "Severity"
+msgstr "重大度"
+
+msgid "Signature download failed. The previous rules are retained."
+msgstr "ダウンロードに失敗しました。現在のルールを引き続き使用します。"
+
+msgid "Signature freshness is unconfirmed"
+msgstr "シグネチャの更新状況が不明です"
+
+msgid "Signature updates are disabled."
+msgstr "シグネチャの更新は無効です。"
+
+msgid "Some events could not be read."
+msgstr "一部のイベントを取得できませんでした。"
+
+msgid "Source"
+msgstr "送信元"
+
+msgid "Status unavailable"
+msgstr "状態を取得できません"
+
+msgid "Suricata IPS"
+msgstr "Suricata IPS"
+
+msgid "Suricata IPS is disabled in the saved configuration."
+msgstr "保存済みの設定で Suricata IPS が無効になっています。"
+
+msgid "Suricata memory"
+msgstr "Suricata のメモリ使用量"
+
+msgid "The current policy is inspecting traffic and can block its reviewed threat signatures."
+msgstr "通信を検査中です。遮断対象のシグネチャに一致した通信をブロックします。"
+
+msgid "The inspection firewall rules conflict with the expected configuration."
+msgstr "検査用のファイアウォールルールが設定と一致しません。"
+
+msgid "The inspection process is not available."
+msgstr "検査プロセスが動作していません。"
+
+msgid "The inspection service is stopped."
+msgstr "検査サービスが停止しています。"
+
+msgid "The packet inspection listener is not available."
+msgstr "パケットを検査するプロセスが受信待ち状態になっていません。"
+
+msgid "The service could not install its packet inspection rules."
+msgstr "検査用のルールを適用できませんでした。"
+
+msgid "The service is not reporting fresh health information."
+msgstr "サービスの状態がしばらく更新されていません。"
+
+msgid "The update request could not be confirmed. Check its status before retrying."
+msgstr "更新を受け付けたか確認できませんでした。再試行する前に更新状況を確認してください。"
+
+msgid "The update request could not be started."
+msgstr "更新を開始できませんでした。"
+
+msgid "The update service is unavailable."
+msgstr "更新サービスを利用できません。"
+
+msgid "Threat signature"
+msgstr "脅威のシグネチャ"
+
+msgid "Time"
+msgstr "日時"
+
+#, c-format
+msgid "Try again in about %d minutes."
+msgstr "約 %d 分後に再試行してください。"
+
+msgid "Unknown"
+msgstr "不明"
+
+msgid "Unnamed signature"
+msgstr "名称のないシグネチャ"
+
+msgid "Update activity is unavailable"
+msgstr "更新状況を取得できません"
+
+msgid "Update deferred: the router needs more free memory."
+msgstr "ルーターの空きメモリが不足しているため、更新を延期しました。"
+
+msgid "Update in progress"
+msgstr "更新中"
+
+msgid "Update needs attention"
+msgstr "更新状況を確認してください"
+
+msgid "Update requested. Its progress and last successful update will appear above."
+msgstr "更新を受け付けました。進行状況と最終更新日時は上部に表示されます。"
+
+msgid "Update signatures"
+msgstr "シグネチャを更新"
+
+msgid "Updates refresh the selected signatures. The installed policy determines which signatures are included."
+msgstr "更新すると、選択済みのシグネチャが最新になります。検査対象はインストール済みのポリシーで決まります。"
+
+msgid "Updating signatures. Current rules remain available."
+msgstr "シグネチャを更新中です。現在のルールを引き続き使用します。"
+
+msgid "Uses the policy installed on this router. Applying settings can briefly pause inspection."
+msgstr "インストール済みのポリシーを使用します。設定の適用時に検査が一時停止する場合があります。"
+
+msgid "You can download signatures before enabling IPS. Updating leaves protection off."
+msgstr "IPS を有効にする前にシグネチャをダウンロードできます。更新しても保護はオフのままです。"
+
+msgid "Traffic may pass without inspection"
+msgstr "通信が検査されずに通過する可能性があります"
+
+msgid "The memory safeguard paused inspection. Reduce router load and check again."
+msgstr "メモリ保護のため検査を一時停止しました。ルーターの負荷を下げてから再度ご確認ください。"
+
+msgid "Reduce traffic and check again after the next refresh."
+msgstr "通信量を減らし、次の自動更新後に状態をご確認ください。"
+
+msgid "If this continues, check the system log for Suricata errors."
+msgstr "この状態が続く場合は、システムログで Suricata のエラーをご確認ください。"
+
+msgid "Packets waiting"
+msgstr "検査待ちのパケット数"
+
+msgid "Queue drops since listener start"
+msgstr "検査キューでの破棄数（受信開始からの累計）"
+
+msgid "New queue drops since last check: %s. If this continues, reduce traffic."
+msgstr "前回の確認後に %s パケットが破棄されました。続く場合は通信量を減らしてください。"
+
+msgid "Queue drops can indicate congestion. Threat blocks are listed separately in recent events."
+msgstr "混雑すると検査キューでパケットが破棄されることがあります。脅威のブロックは「最近のセキュリティイベント」で確認できます。"
+
+msgid "Queue statistics unavailable."
+msgstr "検査キューの統計を取得できません。"
+
+msgid "Current inspection coverage is unconfirmed."
+msgstr "現在の検査範囲を確認できません。"
+
+msgid "No recent events match this filter."
+msgstr "条件に合う最近のイベントはありません。"
+
+msgid "Filter by action"
+msgstr "処理で絞り込む"
+
+msgid "All actions"
+msgstr "すべての処理"

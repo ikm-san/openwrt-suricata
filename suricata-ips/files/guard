@@ -1,0 +1,97 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -u
+. "${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}/common"
+memory_profile=$(uci -q get suricata_ips.main.memory_profile 2>/dev/null || echo standard)
+if ! configure_memory_profile "$memory_profile"; then
+ remove_queue
+ state configuration_invalid
+ exit 1
+fi
+finish() {
+ if remove_queue; then state stopped
+ else
+  logger -t suricata-ips 'Unable to remove owned queue during stop'
+  state queue_remove_failed
+ fi
+}
+trap 'finish; exit' INT TERM
+trap finish EXIT
+queue_since=''
+while :; do
+	reason=''
+	[ ! -e "$IPS_RUN/stopped" ] || reason=stopped
+	engine_pid || reason=engine_unavailable
+	if [ -z "$reason" ]; then
+		rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")
+		available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+		monotonic=$(cut -d . -f 1 /proc/uptime)
+                vmstats=$(awk '
+                 /^allocstall_/ {
+                  if ($2 !~ /^[0-9]+$/ || NF!=2) bad_stalls=1
+                  stalls+=$2; have_stalls=1
+                 }
+                 $1=="pgscan_direct" {scan=$2; have_scan++; if ($2 !~ /^[0-9]+$/ || NF!=2) bad_scan=1}
+                 $1=="oom_kill" {oom=$2; have_oom++; if ($2 !~ /^[0-9]+$/ || NF!=2) bad_oom=1}
+                 END {
+                  a=(!have_stalls || bad_stalls) ? "unknown" : sprintf("%.0f",stalls)
+                  b=(have_scan!=1 || bad_scan) ? "unknown" : scan
+                  c=(have_oom!=1 || bad_oom) ? "unknown" : oom
+                  printf "%s %s %s\n",a,b,c
+                 }' /proc/vmstat) || vmstats=''
+                set -- $vmstats
+                memory_activity "${1:-}" "${2:-}" "${3:-}"
+                memory_guard "$rss" "$available" "$monotonic" "$memory_activity_value" ||
+                 reason=${memory_reason:-memory_measurement_invalid}
+                if memory_number "$rss" && memory_number "$available" && memory_number "$monotonic"; then
+                 soft_low=0
+                 [ "$available" -ge "$IPS_MEMORY_SOFT_KIB" ] || soft_low=1
+                 printf '{"uptime":%s,"rss_kib":%s,"available_kib":%s,"activity":"%s","latched":%s,"reason":"%s","soft_headroom_low":%s}\n' \
+                  "$monotonic" "$rss" "$available" "$memory_activity_value" "${memory_latched:-0}" "${memory_reason:-}" "$soft_low" > "$IPS_RUN/memory.new"
+                 mv -f "$IPS_RUN/memory.new" "$IPS_RUN/memory.json"
+                fi
+	fi
+	now=$(date +%s)
+	queue=$(awk -v q="$IPS_QUEUE" '$1==q {print $0}' /proc/net/netfilter/nfnetlink_queue 2>/dev/null)
+	[ -n "$queue" ] || reason=listener_unavailable
+	newest=$(ls -1t "$IPS_RUN"/log/eve-*.json 2>/dev/null | head -n 1)
+	mtime=0
+	[ -z "$newest" ] || mtime=$(stat -c %Y "$newest" 2>/dev/null || echo 0)
+	[ "$((now-mtime))" -le 30 ] && [ "$now" -ge "$mtime" ] || reason=health_stale
+	if [ -n "$queue" ]; then
+		# Kernel queue rows contain decimal counters only.
+		# shellcheck disable=SC2086
+		set -- $queue
+		if [ "$#" -ne 9 ]; then
+			reason=listener_unavailable
+		else
+			socket_drops=0
+			if [ "$3" != 0 ]; then
+				socket_drops=$(awk -v id="$2" '$2==12 && $3==id {print $9}' /proc/net/netlink)
+			fi
+			queue_progress "$(cut -d . -f 1 /proc/uptime)" "$2" "$3" "$6" "$7" "$8" "$socket_drops" ||
+				reason=queue_backlog
+		fi
+	else
+		queue_since=''
+	fi
+	# A later firewall reload enabling flow offload must not leave a false active claim.
+	if nft list ruleset | grep -qE 'flowtable|flow (add|offload)'; then reason=offload_conflict; fi
+	if [ -z "$reason" ]; then
+		existing=$(nft list table inet "$IPS_TABLE" 2>/dev/null || true)
+ expected=$(grep -c '^add rule ' "$IPS_RUN/queue.nft")
+ actual=$(printf '%s\n' "$existing" | grep -cE 'queue (num 4242 bypass|flags bypass to 4242)' || true)
+ if [ -n "$existing" ] && [ "$actual" != "$expected" ]; then
+  remove_queue || reason=table_conflict
+  existing=$(nft list table inet "$IPS_TABLE" 2>/dev/null || true)
+ fi
+ if [ -z "$existing" ] && [ -z "$reason" ]; then
+			if [ -e "$IPS_RUN/stopped" ] || ! nft -f "$IPS_RUN/queue.nft"; then reason=queue_install_failed; fi
+		elif ! nft list table inet "$IPS_TABLE" | grep -Fq 'comment "suricata-ips-managed-v1"'; then reason=table_conflict; fi
+	fi
+	if [ -n "$reason" ]; then
+		remove_queue || { logger -t suricata-ips 'Unable to remove owned queue'; reason=queue_remove_failed; }
+		state "$reason"
+	else state active; fi
+	sleep 5
+done

@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+# The private 8 MiB tmpfs is the hard bound. Never truncate the active file.
+directory=${SURICATA_LOG_DIR:-/tmp/suricata/log}
+maintain_once() {
+	newest=$(ls -1t "$directory"/eve-*.json 2>/dev/null | head -n 1)
+	current="$directory/eve-$(date +%Y%m%d%H%M).json"
+	count=$(find "$directory" -maxdepth 1 -type f -name 'eve-*.json' | wc -l)
+	[ "$count" -gt 0 ] || return 0
+	# One scan on an idle pass; rescan only after deleting a retained file.
+	used=$(du -sk "$directory" | awk '{print $1}')
+	ls -1tr "$directory"/eve-*.json 2>/dev/null | while IFS= read -r file; do
+		# Protect the newest writer and the current minute across clock changes.
+		if [ "$file" = "$newest" ] || [ "$file" = "$current" ]; then continue; fi
+		if [ "$count" -gt 8 ] || [ "$used" -gt 6144 ]; then
+			rm -f "$file"
+			count=$((count - 1))
+			used=$(du -sk "$directory" | awk '{print $1}')
+		else
+			break
+		fi
+	done
+}
+while :; do
+	maintain_once
+	[ "${1:-}" != --once ] || exit 0
+	sleep 5
+done

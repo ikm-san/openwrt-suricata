@@ -1,0 +1,447 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Fixed ET Open selection. Download/validation never alter the current generation.
+set -eu
+umask 077
+export LC_ALL=C
+if [ "${1:-}" != --bounded ]; then
+    exec timeout -k 330 720 sh "$0" --bounded "$@"
+fi
+shift
+mode=activate archive_input= manual=0 revalidate=0
+case "${1:-}" in
+    '') [ "$#" -eq 0 ] || exit 2;;
+    --manual)
+        manual=1; shift
+        if [ "${1:-}" = --revalidate ]; then revalidate=1; shift; fi
+        [ "$#" -eq 0 ] || exit 2;;
+    --check-only) mode=check; shift; [ "$#" -le 1 ] || exit 2; archive_input=${1:-};;
+    *) echo 'Usage: update [--manual [--revalidate] | --check-only [LOCAL_ARCHIVE]]' >&2; exit 2;;
+esac
+state=${SURICATA_IPS_STATE:-/etc/suricata/ips}
+ram=${SURICATA_IPS_RUNTIME:-/tmp/suricata-ips-update}
+policy=${SURICATA_IPS_POLICY:-/usr/share/suricata-ips}
+lib=${SURICATA_IPS_LIBEXEC:-/usr/libexec/suricata-ips}
+engine=${SURICATA_IPS_ENGINE:-/usr/bin/suricata}
+meminfo=${SURICATA_IPS_MEMINFO:-/proc/meminfo}
+service_run=${SURICATA_IPS_RUN:-/tmp/suricata-ips}
+engine_version=8.0.8
+url="https://rules.emergingthreats.net/open/suricata-$engine_version/emerging.rules.tar.gz"
+started=$(cut -d . -f 1 /proc/uptime)
+now=$(date +%s)
+case "$now" in ''|*[!0-9]*) exit 1;; esac
+[ "$now" -ge 1700000000 ] || { echo clock_invalid >&2; exit 1; }
+mkdir -p "$ram"
+exec 9>"$ram/update.lock"
+flock -n 9 || { echo update_busy >&2; exit 1; }
+validation_pid=''
+work='' stage='' status_ready=0 reported=0 last_success=0 last_attempt=0 source_sha='' rules_sha='' generation='' status_rules=0 status_drops=0
+cleanup() {
+    result=$?
+    trap - EXIT
+    if [ -n "$validation_pid" ]; then kill -KILL "$validation_pid" 2>/dev/null || true; wait "$validation_pid" 2>/dev/null || true; fi
+    if [ "$result" -ne 0 ] && [ "$reported" = 0 ]; then write_status unexpected_failure || true; fi
+    [ -z "$stage" ] || rm -rf -- "$stage"
+    [ -z "$work" ] || rm -rf -- "$work"
+    exit "$result"
+}
+trap cleanup EXIT
+hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+hex() { [ "${#1}" -eq 64 ] && case "$1" in *[!0-9a-f]*) return 1;; esac; }
+uint() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "${#1}" -le 10 ]; }
+field() { jsonfilter -i "$state/update-status.json" -e "@.$1" 2>/dev/null || true; }
+check_engine() {
+    "$engine" -V > "$work/version" 2>&1 || fail engine_unavailable
+    IFS= read -r banner < "$work/version" || fail engine_incompatible
+    case "$banner" in
+        "This is Suricata version $engine_version "*) ;;
+        *) fail engine_incompatible;;
+    esac
+}
+stamp_version() {
+    sed 's/}$/,"validated_engine_version":"'"$engine_version"'"}/' "$1"
+}
+write_status() {
+    [ "$mode" = activate ] && [ "$status_ready" = 1 ] || return 0
+    printf '{"schema":1,"last_attempt":%s,"last_success":%s,"error":"%s","source_sha256":"%s","rules_sha256":"%s","generation":"%s","rules_count":%s,"drop_rules":%s}\n' \
+        "$now" "$last_success" "$1" "$source_sha" "$rules_sha" "$generation" "$status_rules" "$status_drops" > "$state/.update-status.$$"
+    mv -f "$state/.update-status.$$" "$state/update-status.json"
+}
+fail() { reported=1; write_status "$1" || true; echo "$1" >&2; exit 1; }
+trap 'fail interrupted' HUP INT TERM
+preparation_soft=262144 preparation_critical=196608
+validation_rss_limit=98304 validation_reserve=196608 validation_admission=294912
+preparation_headroom() {
+    required_headroom=${1:-$preparation_soft}
+    headroom_start=$(cut -d . -f 1 /proc/uptime)
+    uint "$headroom_start" || fail memory_low
+    while :; do
+        available=$(awk '/^MemAvailable:/ {print $2}' "$meminfo") || fail memory_low
+        uint "$available" || fail memory_low
+        [ "$available" -ge "$required_headroom" ] && return 0
+        [ "$available" -ge "$preparation_critical" ] || fail memory_low
+        headroom_now=$(cut -d . -f 1 /proc/uptime)
+        uint "$headroom_now" || fail memory_low
+        if [ "$headroom_now" -lt "$headroom_start" ] ||
+           [ "$((headroom_now-headroom_start))" -ge 15 ]; then fail memory_low; fi
+        sleep 1 || fail memory_low
+    done
+}
+if [ "$mode" = activate ]; then
+    mkdir -p "$state/generations"
+    [ ! -L "$state/generations" ] || fail invalid_store
+    if [ -f "$state/update-status.json" ]; then
+        last_success=$(field last_success); last_attempt=$(field last_attempt)
+        uint "$last_success" && uint "$last_attempt" || fail invalid_status
+        source_sha=$(field source_sha256); rules_sha=$(field rules_sha256); generation=$(field generation)
+        for value in "$source_sha" "$rules_sha" "$generation"; do [ -z "$value" ] || hex "$value" || fail invalid_status; done
+    fi
+    retry_delay=3600
+    [ "$manual" = 0 ] || retry_delay=60
+    if [ "$last_attempt" -gt "$now" ] || [ "$((now-last_attempt))" -lt "$retry_delay" ]; then
+        echo retry_cooldown >&2; exit 1
+    fi
+    current=$(readlink -f "$state/current" 2>/dev/null || true)
+    previous=$(readlink -f "$state/previous" 2>/dev/null || true)
+    # The update lock excludes a live copy; recover only marked abandoned stages.
+    for abandoned_stage in "$state"/generations/.stage.*; do
+        [ -d "$abandoned_stage" ] && [ ! -L "$abandoned_stage" ] &&
+        [ -f "$abandoned_stage/.managed" ] && [ ! -L "$abandoned_stage/.managed" ] || continue
+        abandoned_target=$(readlink -f "$abandoned_stage" 2>/dev/null) || continue
+        [ "$abandoned_target" != "$current" ] && [ "$abandoned_target" != "$previous" ] || continue
+        rm -rf -- "$abandoned_stage" || fail staging_cleanup_failed
+    done
+    case "$current" in
+        "$state"/generations/*)
+            status_rules=$(jsonfilter -i "$current/metadata.json" -e '@.rules_count' 2>/dev/null || true)
+            status_drops=$(jsonfilter -i "$current/metadata.json" -e '@.drop_rules' 2>/dev/null || true)
+            if ! printf '%s %s\n' "$status_rules" "$status_drops" | awk 'NR!=1 || NF!=2 || $1!~/^[1-9][0-9]*$/ || length($1)>4 || $1>9800 || $2!~/^(0|[1-9][0-9]*)$/ || length($2)>4 || $2>1024 || $2>$1 {exit 1}'; then
+                status_rules=0 status_drops=0
+            fi;;
+    esac
+    status_ready=1
+    write_status checking || fail status_write_failed
+fi
+work=$(mktemp -d "$ram/update.XXXXXX") || fail staging_failed
+mkdir "$work/selected" "$work/generation" "$work/logs"
+for name in selection.tsv categories.tsv source-notices.sha256 reference.config; do
+    [ -f "$policy/$name" ] && [ ! -L "$policy/$name" ] || fail policy_missing
+done
+[ "$(wc -c < "$policy/selection.tsv")" -le 524288 ] && [ "$(wc -c < "$policy/categories.tsv")" -le 4096 ] || fail policy_oversized
+# Validate trusted categories before using them as fixed tar member names.
+awk -F '\t' 'NF!=2 || $1!~/^emerging-[a-z0-9_]+$/ || $1~/^(emerging-deleted|emerging-retired)$/ || length($2)!=64 || $2!~/^[a-f0-9]+$/ || seen[$1]++ {exit 1} END {if(NR<1 || NR>8)exit 1}' "$policy/categories.tsv" || fail invalid_categories
+# Derive the expected count only after the complete trusted selection is checked.
+selection_counts=$(awk -v validate_only=1 -f "$lib/select.awk" "$policy/selection.tsv") || fail selection_invalid
+read -r expected_rules expected_drops <<EOF
+$selection_counts
+EOF
+# Select the larger budget only after the complete count/pin policy is valid.
+if [ "$expected_rules" -gt 5000 ]; then
+    preparation_soft=196608 preparation_critical=131072
+    validation_rss_limit=196608 validation_reserve=131072 validation_admission=327680
+fi
+notice_pin=$(cat "$policy/source-notices.sha256")
+hex "$notice_pin" || fail invalid_notice_pin
+[ "$(stat -c %s "$policy/reference.config")" -le 1048576 ] || fail reference_oversized
+(cd "$policy" && sha256sum selection.tsv categories.tsv source-notices.sha256 reference.config) > "$work/policy-hashes" || fail policy_hash_failed
+policy_sha=$(hash "$work/policy-hashes")
+policy_source=$policy
+policy_unchanged() {
+    (cd "$policy_source" && sha256sum selection.tsv categories.tsv source-notices.sha256 reference.config) > "$work/policy-live-hashes" || fail policy_changed
+    [ "$(hash "$work/policy-live-hashes")" = "$policy_sha" ] || fail policy_changed
+}
+# Preparation uses the existing preparation budget; validation has its own gate.
+preparation_headroom
+mkdir "$work/policy"
+for name in selection.tsv categories.tsv source-notices.sha256 reference.config; do
+    cp "$policy_source/$name" "$work/policy/$name" || fail policy_changed
+done
+(cd "$work/policy" && sha256sum selection.tsv categories.tsv source-notices.sha256 reference.config) > "$work/policy-snapshot-hashes" || fail policy_changed
+[ "$(hash "$work/policy-snapshot-hashes")" = "$policy_sha" ] || fail policy_changed
+policy=$work/policy
+# Bound both content length and actual bytes written, including chunked downloads.
+if [ -n "$archive_input" ]; then
+    [ "$mode" = check ] && [ -f "$archive_input" ] && [ ! -L "$archive_input" ] || fail local_archive_invalid
+    [ "$(stat -c %s "$archive_input")" -le 16777216 ] || fail archive_oversized
+    cp "$archive_input" "$work/source.tar.gz" || fail archive_read_failed
+else
+    (ulimit -f 32768; exec curl --silent --show-error --fail --noproxy '*' --proto '=https' --proto-redir '=https' \
+        --max-redirs 0 --connect-timeout 15 --max-time 120 --max-filesize 16777216 --output "$work/source.tar.gz" "$url") || fail download_failed
+fi
+[ "$(stat -c %s "$work/source.tar.gz")" -gt 0 ] && [ "$(stat -c %s "$work/source.tar.gz")" -le 16777216 ] || fail archive_oversized
+preparation_headroom
+candidate_source_sha=$(hash "$work/source.tar.gz")
+# A fresh authenticated copy of an accepted archive needs no re-extraction.
+# The last success may bind a newer archive to the same immutable generation.
+# Recompute its complete identity before accepting either source receipt.
+# This also accepts previously validated headerless rules without rewriting them.
+if [ "$mode" = activate ] && [ "$revalidate" = 0 ] && [ -z "$archive_input" ]; then
+    current=$(readlink -f "$state/current" 2>/dev/null || true)
+    case "$current" in
+        "$state"/generations/*)
+            current_value() { jsonfilter -i "$current/metadata.json" -e "@.$1" 2>/dev/null || true; }
+            if [ -f "$current/metadata.json" ] && [ ! -L "$current/metadata.json" ] &&
+               [ "$(current_value schema)" = 1 ] &&
+               [ "$(current_value authenticated_download)" = true ] &&
+               [ "$(current_value source_url)" = "$url" ] &&
+               { [ "$(current_value source_sha256)" = "$candidate_source_sha" ] ||
+                 { [ "$last_success" -gt 0 ] && [ "$last_success" -le "$now" ] &&
+                   [ "$source_sha" = "$candidate_source_sha" ] &&
+                   [ "$generation" = "${current##*/}" ] &&
+                   [ "$rules_sha" = "$(current_value rules_sha256)" ]; }; } &&
+               [ "$(current_value policy_sha256)" = "$policy_sha" ] &&
+               [ "$(current_value validated_engine_version)" = "$engine_version" ]; then
+                current_id=${current##*/}
+                hex "$current_id" && [ "$(current_value generation)" = "$current_id" ] || fail current_damaged
+                [ "$(current_value rules_count)" = "$expected_rules" ] &&
+                [ "$(current_value drop_rules)" = "$expected_drops" ] || fail current_damaged
+                for name in suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open; do
+                    [ -f "$current/$name" ] && [ ! -L "$current/$name" ] || fail current_damaged
+                done
+                [ "$(stat -c %s "$current/suricata.rules")" -le 8388608 ] || fail current_damaged
+                current_rules_sha=$(hash "$current/suricata.rules")
+                [ "$current_rules_sha" = "$(current_value rules_sha256)" ] || fail current_damaged
+                awk -v expected="$expected_rules" -v drops="$expected_drops" '
+                    /^[ \t]*(#|$)/ {next}
+                    /^alert / {n++; next}
+                    /^drop / {n++; d++; next}
+                    {bad=1; exit}
+                    END {if(bad || n!=expected || d!=drops)exit 1}
+                ' "$current/suricata.rules" || fail current_damaged
+                (cd "$current" && sha256sum suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open) > "$work/current-hashes" || fail current_damaged
+                printf '%s\n' "$policy_sha" >> "$work/current-hashes"
+                [ "$(hash "$work/current-hashes")" = "$current_id" ] || fail current_damaged
+                check_engine
+                policy_unchanged
+                source_sha=$candidate_source_sha rules_sha=$current_rules_sha generation=$current_id
+                last_success=$now status_rules=$expected_rules status_drops=$expected_drops
+                write_status '' || fail status_write_failed
+                printf 'Rules unchanged: %s selected, %s reviewed blocking actions.\n' "$expected_rules" "$expected_drops"
+                exit 0
+            fi;;
+    esac
+fi
+# A bounded listing rejects duplicate names and traversal. All extraction is -O to
+# stdout, into names selected below; no archive pathname is used for filesystem writes.
+(ulimit -f 64; ulimit -t 15; exec timeout -k 2 20 tar -tzf "$work/source.tar.gz") > "$work/members" || fail archive_invalid
+awk 'length($0)>160 || $0!~/^rules\/(emerging-[a-zA-Z0-9_.-]+\.rules|[a-zA-Z0-9_.-]+|)$/ || seen[$0]++ {exit 1} END {if(NR<3 || NR>256)exit 1}' "$work/members" || fail archive_members_invalid
+expanded=0
+extract() {
+    preparation_headroom
+    member=$1 target=$2 cap=$3
+    [ "$(awk -v name="rules/$member" '$0==name {n++} END{print n+0}' "$work/members")" -eq 1 ] || fail archive_member_missing
+    (ulimit -f "$((cap/512))"; ulimit -t 15; exec timeout -k 2 20 tar -xzOf "$work/source.tar.gz" "rules/$member") > "$target" || fail extraction_failed
+    preparation_headroom
+    size=$(stat -c %s "$target")
+    [ "$size" -gt 0 ] && [ "$size" -le "$cap" ] || fail member_oversized
+    expanded=$((expanded+size)); [ "$expanded" -le 100663296 ] || fail expanded_oversized
+}
+extract LICENSE "$work/LICENSE" 524288
+extract BSD-License.txt "$work/BSD-License.txt" 524288
+extract classification.config "$work/generation/classification.config" 1048576
+(cat "$work/LICENSE"; printf '\000'; cat "$work/BSD-License.txt") > "$work/notices"
+[ "$(hash "$work/notices")" = "$notice_pin" ] || fail notices_changed
+cp "$work/LICENSE" "$work/generation/LICENSE.et-open"
+cp "$work/BSD-License.txt" "$work/generation/BSD-License.et-open"
+tab=$(printf '\t')
+selected_bytes=0
+: > "$work/drops.tsv"
+while IFS="$tab" read -r category header_pin; do
+    extract "$category.rules" "$work/category.rules" 33554432
+    awk '/^[ \t]*#?[ \t]*(alert|drop|reject|pass)[ \t]/ {exit} {print}' "$work/category.rules" > "$work/header"
+    [ "$(hash "$work/header")" = "$header_pin" ] || fail category_license_changed
+    printf '\n\n===== SOURCE: %s.rules =====\n' "$category" >> "$work/generation/LICENSE.et-open"
+    cat "$work/header" >> "$work/generation/LICENSE.et-open"
+    category_bytes=$(ulimit -t 20; exec timeout -k 2 25 awk -v category="$category" -v outdir="$work/selected" -v dropfile="$work/drops.tsv" \
+        -v expected_total="$expected_rules" -v expected_drops="$expected_drops" -v byte_limit="$((8388544-selected_bytes))" \
+        -f "$lib/select.awk" "$policy/selection.tsv" "$work/category.rules") || fail selection_invalid
+    uint "$category_bytes" || fail selected_rules_oversized
+    selected_bytes=$((selected_bytes+category_bytes))
+    rm -f -- "$work/category.rules" "$work/header"
+    preparation_headroom
+done < "$policy/categories.tsv"
+# Check every pinned blocking rule in one bounded pass. Keep embedded tabs intact.
+ucode -e '
+    let input = require("fs").stdin, digest = require("digest"), row, count = 0;
+    while ((row = input.read("line")) != null) {
+        let len = length(row);
+        if (++count > 1024 || len < 67 || len > 65602 || substr(row, 64, 1) != "\t" ||
+            substr(row, -1) != "\n" || !match(substr(row, 0, 64), /^[0-9a-f]{64}$/) ||
+            digest.sha256(substr(row, 65, len - 66)) !== substr(row, 0, 64))
+            exit(1);
+    }
+    if (count != +ARGV[0]) exit(1);
+' "$expected_drops" < "$work/drops.tsv" || fail drop_rule_changed
+drops=$expected_drops
+rm -f -- "$work/drops.tsv"
+preparation_headroom
+# Stream compact ordinal blocks in trusted policy order, retaining no more than
+# 128 rule lines at a time. The original source text remains byte-exact.
+printf '# Selected ET Open rules; source notices accompany this file.\n' > "$work/generation/suricata.rules"
+(ulimit -t 20; ulimit -f 16384; exec timeout -k 2 25 awk -v assemble=1 -v outdir="$work/selected" \
+    -v expected_total="$expected_rules" -v expected_drops="$expected_drops" -v byte_limit=8388544 \
+    -f "$lib/select.awk" "$policy/selection.tsv") >> "$work/generation/suricata.rules" || fail selection_invalid
+rm -rf -- "$work/selected"
+preparation_headroom
+[ "$(stat -c %s "$work/generation/suricata.rules")" -le 8388608 ] || fail selected_rules_oversized
+[ "$(stat -c %s "$policy/reference.config")" -le 1048576 ] || fail reference_oversized
+cp "$policy/reference.config" "$work/generation/reference.config"
+policy_unchanged
+(cd "$work/generation" && sha256sum suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open) > "$work/generation-hashes" || fail generation_hash_failed
+printf '%s\n' "$policy_sha" >> "$work/generation-hashes"
+candidate=$(hash "$work/generation-hashes")
+candidate_rules_sha=$(hash "$work/generation/suricata.rules")
+printf '{"schema":1,"rules_count":%s,"drop_rules":%s,"retrieved":%s,"source_url":"%s","source_sha256":"%s","rules_sha256":"%s","policy_sha256":"%s","generation":"%s","authenticated_download":%s}\n' \
+    "$expected_rules" "$expected_drops" "$now" "$url" "$candidate_source_sha" "$candidate_rules_sha" "$policy_sha" "$candidate" "$(if [ -n "$archive_input" ]; then echo false; else echo true; fi)" > "$work/generation/metadata.json"
+# Release remaining source scratch pages before any concurrent validation.
+# Every retained generation file and the source digest have already been built.
+rm -rf -- "$work/selected"
+rm -f -- "$work/source.tar.gz" "$work/category.rules" "$work/header" "$work/LICENSE" "$work/BSD-License.txt" "$work/notices"
+"$lib/render" "$work/generation" "$work/active.yaml" "$work/logs" || fail configuration_invalid
+check_engine
+# A changed generation is checked by a bounded child. Small policies retain
+# 96 MiB RSS + 192 MiB reserve; validated selections above 5,000 use
+# 192 MiB RSS + 128 MiB reserve and a 320 MiB validation admission floor.
+# Runtime flow buffers are not allocated by the configuration-only check.
+validated_same=0
+current=$(readlink -f "$state/current" 2>/dev/null || true)
+if [ "$mode" = activate ] && [ "$revalidate" = 0 ] && [ "$current" = "$state/generations/$candidate" ] &&
+   [ "$(jsonfilter -i "$current/metadata.json" -e '@.validated_engine_version' 2>/dev/null || true)" = "$engine_version" ]; then
+    for name in suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open; do
+        [ -f "$current/$name" ] && [ ! -L "$current/$name" ] &&
+        [ "$(hash "$current/$name")" = "$(hash "$work/generation/$name")" ] || fail current_damaged
+    done
+    validated_same=1
+fi
+serialized=0
+if [ "$validated_same" = 0 ]; then
+    available=$(awk '/^MemAvailable:/ {print $2}' "$meminfo") || fail memory_low
+    uint "$available" || fail memory_low
+    if [ "$available" -lt "$validation_admission" ] && [ "$mode" = activate ] &&
+       [ "$expected_rules" -gt 5000 ] && [ ! -e "$service_run/stopped" ] &&
+       [ "$(uci -q get suricata_ips.main.enabled 2>/dev/null || true)" = 1 ] &&
+       [ "$(uci -q get suricata_ips.main.memory_profile 2>/dev/null || true)" = extended ] &&
+       [ "$(uci -q get suricata_ips.main.mpm_algorithm 2>/dev/null || true)" = ac-ks ]; then
+        # activate --require-running performs bounded prepare validation after
+        # stopping the old engine and verifies target health or restores it.
+        preparation_headroom
+        serialized=1
+    else
+        preparation_headroom "$validation_admission"
+    fi
+fi
+if [ "$validated_same" = 0 ] && [ "$serialized" = 0 ]; then
+    (ulimit -c 0; ulimit -v 262144; ulimit -f 1024; exec "$engine" -T -v --init-errors-fatal -c "$work/active.yaml" -S "$work/generation/suricata.rules" -l "$work/logs") > "$work/validation.log" 2>&1 &
+    validation_pid=$!
+    validation_start=$(cut -d . -f 1 /proc/uptime)
+    validation_error=''
+    uint "$validation_start" || validation_error=validation_monitor_failed
+    while [ -z "$validation_error" ] && kill -0 "$validation_pid" 2>/dev/null; do
+        validation_rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$validation_pid/status" 2>/dev/null || true)
+        if [ -z "$validation_rss" ]; then
+            validation_state=$(awk '/^State:/ {print $2}' "/proc/$validation_pid/status" 2>/dev/null || true)
+            # An exited child may still be waitable but has no RSS.
+            case "$validation_state" in Z|X) break;; esac
+            kill -0 "$validation_pid" 2>/dev/null || break
+            validation_error=validation_monitor_failed
+            break
+        fi
+        validation_available=$(awk '/^MemAvailable:/ {print $2}' "$meminfo")
+        validation_now=$(cut -d . -f 1 /proc/uptime)
+        if ! uint "$validation_available" || [ "$validation_available" -lt "$validation_reserve" ]; then validation_error=memory_low; fi
+        if ! uint "$validation_rss" || [ "$validation_rss" -gt "$validation_rss_limit" ]; then validation_error=validation_memory_limit; fi
+        if ! uint "$validation_now" || [ "$validation_now" -lt "$validation_start" ] ||
+           [ "$((validation_now-validation_start))" -ge 120 ]; then validation_error=validation_timeout; fi
+        [ -z "$validation_error" ] || break
+        timeout 0.1 sleep 1 || [ "$?" = 124 ] || { validation_error=validation_monitor_failed; break; }
+    done
+    if [ -n "$validation_error" ]; then kill -KILL "$validation_pid" 2>/dev/null || true; fi
+    validation_rc=0
+    wait "$validation_pid" || validation_rc=$?
+    validation_pid=''
+    [ -z "$validation_error" ] || fail "$validation_error"
+    [ "$validation_rc" = 0 ] || fail rules_invalid
+    [ "$(grep -c "rule files processed\. $expected_rules rules successfully loaded, 0 rules failed, 0 rules skipped" "$work/validation.log")" -eq 1 ] || fail rule_count_unconfirmed
+    [ "$(grep -c 'rule files processed\.' "$work/validation.log")" -eq 1 ] || fail multiple_rule_summaries
+    if grep -Ei 'flowbit.*checked.*not set' "$work/validation.log" >/dev/null; then fail dependencies_unresolved; fi
+fi
+policy_unchanged
+# Only successful validation (or exact content with a prior validation stamp)
+# may carry this proof into the generation metadata.
+if [ "$serialized" = 0 ]; then
+    stamp_version "$work/generation/metadata.json" > "$work/generation/metadata.new"
+    mv -f "$work/generation/metadata.new" "$work/generation/metadata.json"
+fi
+if [ "$mode" = check ]; then
+    # Keep a single bounded RAM candidate for review, never usable as an activated
+    # local-file update through this command.
+    checked=$ram/checked-generation
+    [ ! -L "$checked" ] || fail invalid_check_store
+    rm -rf -- "$checked"
+    mv "$work/generation" "$checked"
+    printf '%s\n' "$checked"
+    exit 0
+fi
+current=$(readlink -f "$state/current" 2>/dev/null || true)
+if [ "$current" = "$state/generations/$candidate" ] && [ "$serialized" = 0 ] && [ "$revalidate" = 0 ]; then
+    for name in suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open; do
+        [ -f "$state/current/$name" ] && [ ! -L "$state/current/$name" ] && [ "$(hash "$state/current/$name")" = "$(hash "$work/generation/$name")" ] || fail current_damaged
+    done
+else
+    # Reserve 420 seconds for acknowledged activation and bounded recovery.
+    # Use monotonic uptime so a wall-clock correction cannot consume the reserve.
+    uptime_now=$(cut -d . -f 1 /proc/uptime)
+    uint "$started" && uint "$uptime_now" && [ "$((uptime_now-started))" -le 300 ] || fail activation_budget_exhausted
+    free=$(df -Pk "$state" | awk 'NR==2 {print $4}')
+    uint "$free" && [ "$free" -ge 32768 ] || fail storage_low
+    destination=$state/generations/$candidate
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        [ -d "$destination" ] && [ ! -L "$destination" ] && [ -f "$destination/.managed" ] || fail generation_conflict
+        for name in suricata.rules classification.config reference.config LICENSE.et-open BSD-License.et-open; do
+            [ -f "$destination/$name" ] && [ ! -L "$destination/$name" ] && [ "$(hash "$destination/$name")" = "$(hash "$work/generation/$name")" ] || fail generation_conflict
+        done
+    else
+        stage=$(mktemp -d "$state/generations/.stage.XXXXXX") || fail staging_failed
+        : > "$stage/.managed" || fail staging_failed
+        cp "$work/generation/"* "$stage/" || { rm -rf -- "$stage"; fail staging_failed; }
+        mv "$stage" "$destination" || { rm -rf -- "$stage"; fail staging_failed; }
+        stage=''
+    fi
+    policy_unchanged
+    activation_epoch=$(date +%s)
+    activation_rc=0
+    if [ "$serialized" = 1 ]; then
+        "$lib/activate" --require-running "$destination" || activation_rc=$?
+    else
+        "$lib/activate" "$destination" || activation_rc=$?
+    fi
+    if [ "$activation_rc" -ne 0 ]; then
+        retained_current=$(readlink -f "$state/current" 2>/dev/null || true)
+        retained_previous=$(readlink -f "$state/previous" 2>/dev/null || true)
+        [ "$destination" = "$retained_current" ] || [ "$destination" = "$retained_previous" ] || rm -rf -- "$destination"
+        fail activation_failed
+    fi
+    [ "$(readlink -f "$state/current" 2>/dev/null || true)" = "$state/generations/$candidate" ] || fail activation_unconfirmed
+fi
+if [ "$serialized" = 1 ]; then
+    [ "$(cat "$service_run/generation" 2>/dev/null || true)" = "$state/generations/$candidate" ] || fail activation_unconfirmed
+    receipt=$service_run/activation-validated.json
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] || fail activation_unconfirmed
+    [ "$(jsonfilter -i "$receipt" -e '@.generation' 2>/dev/null || true)" = "$candidate" ] || fail activation_unconfirmed
+    checked=$(jsonfilter -i "$receipt" -e '@.checked' 2>/dev/null || true)
+    uint "$checked" && [ "$checked" -ge "$activation_epoch" ] && [ "$checked" -le "$(date +%s)" ] || fail activation_unconfirmed
+    # The target has now passed prepare and running-health acknowledgement.
+    stamp_version "$work/generation/metadata.json" > "$state/generations/$candidate/.metadata.validated.$$" || fail validation_stamp_failed
+    mv -f "$state/generations/$candidate/.metadata.validated.$$" "$state/generations/$candidate/metadata.json" || fail validation_stamp_failed
+fi
+source_sha=$candidate_source_sha rules_sha=$candidate_rules_sha generation=$candidate last_success=$now status_rules=$expected_rules status_drops=$expected_drops
+write_status '' || fail status_write_failed
+# Remove only updater-owned digest directories after success, retaining both links.
+current=$(readlink -f "$state/current")
+previous=$(readlink -f "$state/previous" 2>/dev/null || true)
+for directory in "$state"/generations/*; do
+    [ -d "$directory" ] && [ ! -L "$directory" ] && [ -f "$directory/.managed" ] || continue
+    name=${directory##*/}; hex "$name" || continue
+    [ "$directory" = "$current" ] || [ "$directory" = "$previous" ] || rm -rf -- "$directory"
+done
+printf 'Rules current: %s selected, %s reviewed blocking actions.\n' "$expected_rules" "$expected_drops"

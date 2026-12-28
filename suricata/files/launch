@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+[ "$#" = 2 ] || exit 64
+config=$1 digest=$2
+[ "$(sha256sum "$config" | cut -d ' ' -f 1)" = "$digest" ] || exit 1
+ticks=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$$/stat")
+case "$ticks" in ''|*[!0-9]*) exit 1;; esac
+exec "${SURICATA_ENGINE:-/usr/bin/suricata}" --init-errors-fatal -c "$config" --af-packet \
+    --set "sensor-name=suricata-$digest-$$-$ticks"

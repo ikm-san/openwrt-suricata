@@ -1,0 +1,1 @@
+alert udp any any -> any 49001 (msg:"LOCAL controlled IDS IPv4 or IPv6 test"; content:"LN6001-SURICATA-BENIGN-TEST-v1"; depth:30; sid:9900001; rev:1;)

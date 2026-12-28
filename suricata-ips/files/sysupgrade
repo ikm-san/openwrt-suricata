@@ -1,0 +1,5 @@
+/etc/suricata/ips/
+/usr/share/suricata-ips/selection.tsv
+/usr/share/suricata-ips/categories.tsv
+/usr/share/suricata-ips/source-notices.sha256
+/usr/share/suricata-ips/reference.config

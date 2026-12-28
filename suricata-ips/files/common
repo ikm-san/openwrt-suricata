@@ -1,0 +1,186 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+IPS_RUN=${SURICATA_IPS_RUN:-/tmp/suricata-ips}
+IPS_STORE=${SURICATA_IPS_STORE:-/etc/suricata/ips}
+IPS_LIB=${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}
+IPS_QUEUE=4242
+IPS_TABLE=suricata_ips
+numeric() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
+safe_iface() {
+	case "$1" in ''|.|..|*[!a-zA-Z0-9_.:-]*) return 1;; esac
+	[ "${#1}" -le 15 ]
+}
+remove_queue() {
+	tables=$(nft list tables) || return 1
+	printf '%s\n' "$tables" | grep -qx "table inet $IPS_TABLE" || return 0
+	nft list table inet "$IPS_TABLE" | grep -Fq 'comment "suricata-ips-managed-v1"' || return 1
+	nft delete table inet "$IPS_TABLE"
+}
+state() {
+	mkdir -p "$IPS_RUN"
+	printf '{"state":"%s","checked":%s}\n' "$1" "$(date +%s)" > "$IPS_RUN/state.new"
+	mv -f "$IPS_RUN/state.new" "$IPS_RUN/state.json"
+}
+engine_pid() {
+	pid=$(cat "$IPS_RUN/engine.pid" 2>/dev/null) || return 1
+	numeric "$pid" && [ -r "/proc/$pid/cmdline" ] || return 1
+	tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$IPS_RUN/active.yaml" || return 1
+	kill -0 "$pid" 2>/dev/null
+}
+
+
+# Router-wide headroom is sampled independently of engine RSS. Short management
+# allocation bursts must not repeatedly tear down otherwise healthy inspection.
+IPS_ENGINE_RSS_MAX_KIB=131072
+IPS_MEMORY_CRITICAL_KIB=196608
+IPS_MEMORY_SOFT_KIB=262144
+IPS_MEMORY_RECOVER_KIB=278528
+IPS_MEMORY_SOFT_SECONDS=15
+IPS_MEMORY_RECOVER_SECONDS=10
+IPS_MEMORY_CORROBORATE=0
+IPS_MEMORY_QUIET_RECOVER_KIB=278528
+configure_memory_profile() {
+ case "$1" in
+  standard)
+   IPS_ENGINE_RSS_MAX_KIB=131072
+   IPS_MEMORY_CRITICAL_KIB=196608
+   IPS_MEMORY_SOFT_KIB=262144
+   IPS_MEMORY_RECOVER_KIB=278528
+   IPS_MEMORY_CORROBORATE=0
+   IPS_MEMORY_QUIET_RECOVER_KIB=278528;;
+  extended)
+   IPS_ENGINE_RSS_MAX_KIB=196608
+   IPS_MEMORY_CRITICAL_KIB=131072
+   IPS_MEMORY_SOFT_KIB=196608
+   IPS_MEMORY_RECOVER_KIB=229376
+   IPS_MEMORY_CORROBORATE=1
+   IPS_MEMORY_QUIET_RECOVER_KIB=196608;;
+  *) return 1;;
+ esac
+}
+memory_number() {
+ numeric "$1" && [ "${#1}" -le 10 ] || return 1
+ case "$1" in 0|[1-9]*) return 0;; *) return 1;; esac
+}
+# A nonempty NFQUEUE can be draining continuously. Compare the packet ID
+# advance with the change in depth. Full queues reject packets before
+# assigning an ID, but insertion can also fail after assignment. Subtract
+# all kernel drops for a conservative lower bound on completed packets.
+# Treat netlink delivery loss as unhealthy even if IDs advanced.
+# Arguments: uptime, listener, depth, kernel drops, user drops, ID, socket drops.
+queue_progress() {
+ local value elapsed arrivals rejected
+ for value in "$@"; do
+  memory_number "$value" && [ "$value" -le 4294967295 ] || return 1
+ done
+ [ "$#" = 7 ] || return 1
+ if [ "$3" = 0 ]; then
+  queue_since=''
+ elif [ -z "${queue_since:-}" ] || [ "$2" != "$queue_peer" ]; then
+  queue_since=$1
+ elif [ "$1" -lt "$queue_since" ]; then
+  return 1
+ elif [ "$5:$7" = "$queue_losses" ]; then
+  # At most one 32-bit wrap can occur between consecutive polls.
+  arrivals=$(( ($6 - queue_id + 4294967296) % 4294967296 ))
+  rejected=$(( ($4 - queue_rejected + 4294967296) % 4294967296 ))
+  if [ "$arrivals" -lt 2147483648 ] && [ "$((queue_depth + arrivals - rejected))" -gt "$3" ]; then
+   queue_since=$1
+  fi
+ fi
+ queue_peer=$2
+ queue_losses="$5:$7"
+ queue_depth=$3
+ queue_rejected=$4
+ queue_id=$6
+ [ -n "$queue_since" ] || return 0
+ elapsed=$(($1 - queue_since))
+ [ "$elapsed" -lt 30 ]
+}
+# System-wide activity, not attribution to Suricata. Missing/regressed counters
+# are unknown, never evidence of quiet memory. The first sample sets a baseline.
+memory_activity() {
+ memory_activity_value=unknown
+ oom_advanced=0
+ if memory_number "$3" && [ -n "${memory_oom_last:-}" ] &&
+    [ "$3" -gt "$memory_oom_last" ]; then oom_advanced=1; fi
+ if ! memory_number "$1" || ! memory_number "$2" || ! memory_number "$3"; then
+  memory_stalls_last='' memory_scan_last=''
+  if memory_number "$3"; then memory_oom_last=$3; else memory_oom_last=''; fi
+  [ "$oom_advanced" = 0 ] || memory_activity_value=oom
+  return 0
+ fi
+ if [ "$oom_advanced" = 1 ]; then memory_activity_value=oom
+ elif [ -n "${memory_stalls_last:-}" ] &&
+      [ "$1" -ge "$memory_stalls_last" ] &&
+      [ "$2" -ge "$memory_scan_last" ] &&
+      [ "$3" -ge "$memory_oom_last" ]; then
+  memory_activity_value=quiet
+  if [ "$1" -gt "$memory_stalls_last" ] ||
+     [ "$2" -gt "$memory_scan_last" ]; then memory_activity_value=reclaim; fi
+ fi
+ memory_stalls_last=$1 memory_scan_last=$2 memory_oom_last=$3
+}
+
+memory_guard() {
+ rss_value=$1 available_value=$2 monotonic_value=$3
+ activity_value=${4:-unknown}
+ case "$activity_value" in quiet|reclaim|oom|unknown) ;; *) activity_value=unknown;; esac
+ immediate_reason=''
+ if ! memory_number "$rss_value" || ! memory_number "$available_value" || ! memory_number "$monotonic_value"; then
+  memory_latched=1 memory_low_since='' memory_recover_since=''
+  memory_reason=memory_measurement_invalid
+  return 1
+ fi
+ if [ "$rss_value" -gt "$IPS_ENGINE_RSS_MAX_KIB" ]; then
+  immediate_reason=memory_engine_limit
+ elif [ "$available_value" -lt "$IPS_MEMORY_CRITICAL_KIB" ]; then
+  immediate_reason=memory_headroom_critical
+ elif [ -n "${memory_last:-}" ] && [ "$monotonic_value" -lt "$memory_last" ]; then
+  immediate_reason=memory_clock_invalid
+ elif [ "$activity_value" = oom ]; then
+  immediate_reason=memory_oom
+ fi
+ memory_last=$monotonic_value
+ if [ -n "$immediate_reason" ]; then
+  memory_latched=1 memory_low_since='' memory_recover_since=''
+  memory_reason=$immediate_reason
+  return 1
+ fi
+ if [ "${memory_latched:-0}" = 1 ]; then
+  recover_kib=$IPS_MEMORY_RECOVER_KIB
+  recovery_allowed=1 recovery_mode=reserve
+  if [ "$IPS_MEMORY_CORROBORATE" = 1 ]; then
+   case "$activity_value" in
+    quiet) recover_kib=$IPS_MEMORY_QUIET_RECOVER_KIB; recovery_mode=quiet;;
+    reclaim) recovery_allowed=0;;
+   esac
+  fi
+  [ "${memory_recover_mode:-}" = "$recovery_mode" ] || memory_recover_since=''
+  memory_recover_mode=$recovery_mode
+  if [ "$recovery_allowed" = 1 ] && [ "$available_value" -ge "$recover_kib" ]; then
+   [ -n "${memory_recover_since:-}" ] || memory_recover_since=$monotonic_value
+   if [ "$((monotonic_value-memory_recover_since))" -ge "$IPS_MEMORY_RECOVER_SECONDS" ]; then
+    memory_latched=0 memory_low_since='' memory_recover_since='' memory_reason=''
+    return 0
+   fi
+  else memory_recover_since=''; fi
+  return 1
+ fi
+ if [ "$available_value" -lt "$IPS_MEMORY_SOFT_KIB" ] &&
+    { [ "$IPS_MEMORY_CORROBORATE" != 1 ] || [ "$activity_value" != quiet ]; }; then
+  low_mode=headroom
+  [ "$IPS_MEMORY_CORROBORATE" != 1 ] || low_mode=$activity_value
+  [ "${memory_low_mode:-}" = "$low_mode" ] || memory_low_since=''
+  memory_low_mode=$low_mode
+  [ -n "${memory_low_since:-}" ] || memory_low_since=$monotonic_value
+  if [ "$((monotonic_value-memory_low_since))" -ge "$IPS_MEMORY_SOFT_SECONDS" ]; then
+   memory_latched=1 memory_recover_since=''
+   if [ "$activity_value" = reclaim ]; then memory_reason=memory_reclaim
+   else memory_reason=memory_headroom_low; fi
+   return 1
+  fi
+ else memory_low_since=''; fi
+ memory_reason=''
+ return 0
+}

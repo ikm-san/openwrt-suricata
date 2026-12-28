@@ -1,0 +1,96 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# A fixed procd one-shot; callers supply no command, path, URL or policy.
+set -u
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+ram=/tmp/suricata-ips-luci
+status=/etc/suricata/ips/update-status.json
+lock=/tmp/suricata-ips-update/update.lock
+[ "$#" = 1 ] || exit 2
+case "$1" in queue|run|state) mode=$1;; *) exit 2;; esac
+uint() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "${#1}" -le 10 ]; }
+reply() { printf '{"accepted":%s,"reason":"%s","retry_after":%s}\n' "$1" "$2" "$3"; }
+field() {
+ [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %s "$1")" -le 4096 ] || return 0
+ jsonfilter -i "$1" -e "@.$2" 2>/dev/null || true
+}
+busy_lock() {
+ [ -f "$1" ] && [ ! -L "$1" ] || return 1
+ (exec 6<"$1"; ! flock -n 6)
+}
+# Status polling observes kernel locks without briefly acquiring an updater lock.
+observed_lock() {
+ [ -e "$1" ] || return 1
+ [ -f "$1" ] && [ ! -L "$1" ] && [ -r /proc/locks ] || return 2
+ identity=$(stat -c '%d %i' "$1") || return 2
+ # stat emits two numeric fields; split them deliberately before validation.
+ # shellcheck disable=SC2086
+ set -- $identity
+ [ "$#" = 2 ] && uint "$1" && uint "$2" || return 2
+ device=$1 inode=$2
+ major=$(( ((device >> 8) & 4095) | ((device >> 32) & 4294963200) ))
+ minor=$(( (device & 255) | ((device >> 12) & 4294967040) ))
+ key=$(printf '%02x:%02x:%s' "$major" "$minor" "$inode")
+ awk -v key="$key" '$2=="FLOCK" && $4=="WRITE" && $6==key {found=1; exit} END {exit !found}' /proc/locks
+}
+queued() {
+ queued_at=$(field "$ram/job.json" queued_at)
+ uint "$queued_at" && [ "$now" -ge "$queued_at" ] && [ "$((now-queued_at))" -lt 30 ]
+}
+now=$(date +%s)
+uint "$now" || exit 1
+[ "$now" -ge 1700000000 ] || { reply false unavailable 0; exit 1; }
+if [ "$mode" = state ]; then
+ running=false
+ for path in "$lock" "$ram/job.lock"; do
+  observed_lock "$path"; rc=$?
+  if [ "$rc" = 0 ]; then running=true; break; fi
+  [ "$rc" = 1 ] || running=null
+ done
+ if queued; then running=true; fi
+ printf '{"running":%s}\n' "$running"
+ exit 0
+fi
+[ ! -L "$ram" ] || { reply false unavailable 0; exit 1; }
+mkdir -p "$ram" || exit 1
+[ "$(stat -c '%u:%a' "$ram")" = 0:700 ] || { reply false unavailable 0; exit 1; }
+for name in dispatch.lock job.lock job.json result log; do [ ! -L "$ram/$name" ] || exit 1; done
+exec 8>"$ram/dispatch.lock"
+if [ "$mode" = queue ]; then
+ flock -n 8 || { reply false busy 5; exit 0; }
+ [ -x /usr/libexec/suricata-ips/update ] || { reply false unavailable 0; exit 0; }
+ if busy_lock "$lock" || busy_lock "$ram/job.lock" || queued; then reply false busy 5; exit 0; fi
+ last=$(field "$status" last_attempt)
+ [ -n "$last" ] || last=0
+ uint "$last" || { reply false unavailable 0; exit 0; }
+ if [ "$last" -gt "$now" ] || [ "$((now-last))" -lt 3600 ]; then
+  reply false cooldown "$((last+3600-now))"; exit 0
+ fi
+ printf '{"queued_at":%s}\n' "$now" > "$ram/job.json"
+ # add updates this single fixed instance; no respawn and no startup enablement.
+ if ! ubus -t 2 call service add '{"name":"suricata-ips-luci-update","instances":{"update":{"command":["/usr/libexec/suricata-ips/luci-update","run"],"term_timeout":185,"stdout":false,"stderr":false}}}' >/dev/null; then
+  rm -f "$ram/job.json"
+  reply false failed 0; exit 0
+ fi
+ reply true queued 0
+ exit 0
+fi
+# Only a pending enqueue can run; dispatch and job locks also exclude duplicates.
+flock -w 5 8 || exit 1
+queued || exit 1
+exec 7>"$ram/job.lock"
+flock -n 7 || exit 1
+rm -f "$ram/job.json" "$ram/result"
+exec 8>&-
+finish() { rm -f "$ram/job.json"; }
+trap finish EXIT
+trap 'exit 143' HUP INT TERM
+# Drain all output, retaining at most 64 KiB. Never impose a file-size limit on
+# the updater's own staging files, and never turn its acceptance into success.
+(
+ exec 7>&-
+ env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/libexec/suricata-ips/update
+ printf '%s\n' "$?" > "$ram/result"
+) 2>&1 | { dd bs=1024 count=64 2>/dev/null; cat >/dev/null; } > "$ram/log"
+[ "$(cat "$ram/result" 2>/dev/null)" = 0 ]

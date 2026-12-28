@@ -1,0 +1,337 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# shellcheck disable=SC2034,SC2154,SC3045
+START=95
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS='prepare_rules apply_config activate recover guard_start guard_stop trigger_reload stop_internal'
+
+mark_stop_intent() {
+    mkdir -p "${SURICATA_RUN_ROOT:-/tmp/suricata}"
+    intent_file=$(mktemp "${SURICATA_RUN_ROOT:-/tmp/suricata}/stop-intent.XXXXXX") || return 1
+    cat /proc/sys/kernel/random/uuid > "$intent_file"
+    mv -f "$intent_file" "${SURICATA_RUN_ROOT:-/tmp/suricata}/stop-intent"
+}
+# This runs before rc.common acquires the service lock, including during activation.
+case "${action:-}" in
+    stop|shutdown)
+        mark_stop_intent
+        : > "${SURICATA_RUN_ROOT:-/tmp/suricata}/explicit-stop" ;;
+    restart) mark_stop_intent ;;
+esac
+stop_service() {
+    mark_stop_intent
+    case "${action:-}" in stop|shutdown) : > "${SURICATA_RUN_ROOT:-/tmp/suricata}/explicit-stop";; esac
+}
+
+
+suricata_paths() {
+runtime=${SURICATA_RUN_ROOT:-/tmp/suricata}
+config_dir=${SURICATA_CONFIG_DIR:-/etc/suricata}
+libexec=${SURICATA_LIBEXEC:-/usr/libexec/suricata}
+control=${SURICATA_CONTROL:-/usr/libexec/suricata-rules-update/control}
+engine=${SURICATA_ENGINE:-/usr/bin/suricata}
+log_dir=${SURICATA_LOG_DIR:-$runtime/log}
+}
+
+collect_interface() {
+case "$1" in ''|.|..|*[!a-zA-Z0-9_.:-]*) bad_interface=1; return 1 ;; esac
+[ "${#1}" -le 15 ] && [ -r "${SURICATA_SYS_NET:-/sys/class/net}/$1/ifindex" ] || { bad_interface=1; return 1; }
+interfaces="$interfaces $1"
+}
+
+clean_prepared() {
+    [ -d "$runtime/configs" ] || return 0
+    active=$(readlink -f "$runtime/active.yaml" 2>/dev/null || true)
+    pending=${SURICATA_UPDATE_RAM:-/tmp/suricata-rules-update}/transaction.json
+    rollback='' trial=''
+    if [ -f "$pending" ]; then
+        rollback=$(jsonfilter -i "$pending" -e '@.rollback_config' 2>/dev/null) || rollback=''
+        trial=$(jsonfilter -i "$pending" -e '@.candidate_config' 2>/dev/null) || trial=''
+    fi
+    retained=''
+    selection=${SURICATA_UPDATE_STORE:-/etc/suricata/rules-updates}/selected/selection.json
+    if [ -f "$selection" ]; then
+        for view in current previous; do
+            if [ "$(jsonfilter -i "$selection" -e "@.$view.kind")" = builtin ]; then
+                digest=$(jsonfilter -i "$selection" -e "@.$view.config_sha256") || digest=''
+                retained="$retained $runtime/configs/$digest.yaml"
+            fi
+        done
+    fi
+    newest=$(ls -1t "$runtime"/configs/*.yaml 2>/dev/null | head -n 2)
+    for cached in "$runtime"/configs/*.yaml; do
+        [ -f "$cached" ] || continue
+        [ "$cached" != "$active" ] && [ "$cached" != "$rollback" ] && [ "$cached" != "$trial" ] || continue
+        case " $retained " in *" $cached "*) continue;; esac
+        printf '%s\n' "$newest" | grep -Fxq "$cached" && continue
+        rm -f "$cached" "$cached.interfaces" "$cached.json" "$cached.inputs" "$cached.validated"
+    done
+    for snapshot in "$runtime"/inputs/*; do
+        [ -d "$snapshot" ] && [ ! -L "$snapshot" ] && [ -f "$snapshot/.suricata-inputs" ] || continue
+        referenced=0
+        for input_list in "$runtime"/configs/*.yaml.inputs; do
+            [ -f "$input_list" ] || continue
+            if grep -Fq " $snapshot/" "$input_list"; then referenced=1; break; fi
+        done
+        if [ "$referenced" = 0 ]; then chmod u+w "$snapshot"; rm -rf -- "$snapshot"; fi
+    done
+}
+
+prepare_config() {
+suricata_paths
+UCI_CONFIG_DIR=${SURICATA_UCI_DIR:-/etc/config}
+config_load "${SURICATA_UCI_NAME:-suricata}"
+config_get_bool enabled main enabled 0
+[ "$enabled" = 1 ] || return 2
+config_get mode main mode monitor
+[ "$mode" = monitor ] || { logger -t suricata 'Only monitor mode is implemented'; return 1; }
+config_get home_net main home_net ''
+config_get threads main threads 1
+config_get ruleset main ruleset builtin
+case "$ruleset" in builtin|managed) ;; *) return 1;; esac
+interfaces='' bad_interface=0
+config_list_foreach main interface collect_interface
+[ "$bad_interface" = 0 ] && [ -n "$interfaces" ] || return 1
+umask 077
+clean_prepared
+available=$(awk '/^MemAvailable:/ {print $2}' "${SURICATA_UPDATE_MEMINFO:-/proc/meminfo}")
+case "$available" in ''|*[!0-9]*) return 1;; esac
+[ "$available" -ge 327680 ] || { logger -t suricata 'Configuration validation deferred: insufficient memory'; return 1; }
+mkdir -p "$runtime/configs" "$runtime/check" "$runtime/inputs"
+kind=${1:-$ruleset}
+case "$kind" in
+builtin) descriptor='{"kind":"builtin","serial":0,"manifest_sha256":"","rules_count":0}' ;;
+managed)
+[ -x "$control" ] || { logger -t suricata 'Managed rules require the rule updater'; return 1; }
+if [ -n "${2:-}" ]; then descriptor=$("$control" verify "$2" "${3:-fresh}") || return 1
+else descriptor=$("$control" resolve current) || return 1; fi ;;
+*) return 1 ;;
+esac
+kind=$(jsonfilter -s "$descriptor" -e '@.kind') || return 1
+serial=$(jsonfilter -s "$descriptor" -e '@.serial') || return 1
+manifest_digest=$(jsonfilter -s "$descriptor" -e '@.manifest_sha256') || return 1
+expected_count=$(jsonfilter -s "$descriptor" -e '@.rules_count') || return 1
+expires=$(jsonfilter -s "$descriptor" -e '@.expires') || expires=0
+if [ "$kind" = managed ]; then
+rule_dir=${SURICATA_UPDATE_STORE:-/etc/suricata/rules-updates}/generations/$serial
+rule_name=suricata.rules
+classification=$rule_dir/classification.config reference=$rule_dir/reference.config
+else
+rule_dir=$config_dir/rules rule_name=test.rules
+classification=$config_dir/classification.config reference=$config_dir/reference.config
+fi
+# Snapshot editable local inputs before validation, so recovery uses those same bytes.
+input_bytes=0
+if [ "$kind" = builtin ]; then source_inputs="$rule_dir/$rule_name $classification $reference $config_dir/threshold.config"
+else source_inputs="$config_dir/threshold.config"; fi
+for input in $source_inputs; do
+    [ -f "$input" ] && [ ! -L "$input" ] || return 1
+    size=$(wc -c < "$input")
+    case "$input" in */test.rules) cap=8388608;; *) cap=524288;; esac
+    [ "$size" -le "$cap" ] || return 1
+    input_bytes=$((input_bytes + size))
+done
+used=$(du -sk "$runtime/inputs" | awk '{print $1}')
+[ "$((used + (input_bytes + 1023) / 1024))" -le 32768 ] || { logger -t suricata 'Local input snapshot budget exhausted'; return 1; }
+input_tmp=$(mktemp -d "$runtime/input-new.XXXXXX") || return 1
+if [ "$kind" = builtin ]; then
+    cp "$rule_dir/$rule_name" "$input_tmp/test.rules" && cp "$classification" "$input_tmp/classification.config" && cp "$reference" "$input_tmp/reference.config" || { rm -rf -- "$input_tmp"; return 1; }
+fi
+cp "$config_dir/threshold.config" "$input_tmp/threshold.config" || { rm -rf -- "$input_tmp"; return 1; }
+input_ids=''
+for input in "$input_tmp"/*; do
+    [ -f "$input" ] && [ ! -L "$input" ] || { rm -rf -- "$input_tmp"; return 1; }
+    case "$input" in */test.rules) cap=8388608;; *) cap=524288;; esac
+    [ "$(wc -c < "$input")" -le "$cap" ] || { rm -rf -- "$input_tmp"; return 1; }
+    input_ids="$input_ids${input##*/}:$(sha256sum "$input" | cut -d ' ' -f 1) "
+done
+input_digest=$(printf '%s' "$input_ids" | sha256sum | cut -d ' ' -f 1)
+input_snapshot=$runtime/inputs/$input_digest
+if [ -d "$input_snapshot" ] && [ ! -L "$input_snapshot" ]; then
+    for input in "$input_tmp"/*; do
+        [ "$(sha256sum "$input" | cut -d ' ' -f 1)" = "$(sha256sum "$input_snapshot/${input##*/}" | cut -d ' ' -f 1)" ] || { rm -rf -- "$input_tmp"; return 1; }
+    done
+    rm -rf -- "$input_tmp"
+else
+    : > "$input_tmp/.suricata-inputs"
+    chmod 0400 "$input_tmp"/* "$input_tmp/.suricata-inputs"
+    mv "$input_tmp" "$input_snapshot" || return 1
+    chmod 0500 "$input_snapshot"
+fi
+threshold=$input_snapshot/threshold.config
+if [ "$kind" = builtin ]; then
+    rule_dir=$input_snapshot
+    classification=$input_snapshot/classification.config reference=$input_snapshot/reference.config
+fi
+candidate=$(mktemp "$runtime/candidate.XXXXXX") || return 1
+# Values are validated by collect_interface and render-config before expansion.
+# shellcheck disable=SC2086
+SURICATA_CONFIG_DIR="$config_dir" SURICATA_LOG_DIR="$log_dir" SURICATA_RULE_DIR="$rule_dir" \
+ SURICATA_RULE_NAME="$rule_name" SURICATA_CLASSIFICATION="$classification" SURICATA_REFERENCE="$reference" SURICATA_THRESHOLD="$threshold" \
+ "$libexec/render-config" "$home_net" "$threads" $interfaces > "$candidate" || { rm -f "$candidate"; return 1; }
+for input in "$rule_dir/$rule_name" "$classification" "$reference" "$threshold"; do
+[ -f "$input" ] && [ ! -L "$input" ] || { rm -f "$candidate"; return 1; }
+printf '# input-sha256: %s\n' "$(sha256sum "$input" | cut -d ' ' -f 1)" >> "$candidate"
+done
+printf '# generation: %s %s %s\n' "$kind" "$serial" "$manifest_digest" >> "$candidate"
+checkdir=$(mktemp -d "$runtime/check/test.XXXXXX") || { rm -f "$candidate"; return 1; }
+(ulimit -v 262144; ulimit -f 256
+ timeout -k 5 120 "$engine" -T -v --init-errors-fatal -c "$candidate" -l "$checkdir") > "$checkdir/validation.log" 2>&1
+result=$?
+cp "$checkdir/validation.log" "$runtime/last-validation.log"
+loaded=$(sed -n 's/.*rule files processed\. \([0-9]*\) rules successfully loaded, 0 rules failed, 0 rules skipped.*/\1/p' "$checkdir/validation.log")
+rm -rf -- "$checkdir"
+case "$loaded" in ''|*[!0-9]*) result=1;; esac
+[ "$kind" != managed ] || [ "$loaded" = "$expected_count" ] || result=1
+if [ "$result" != 0 ]; then rm -f "$candidate"; clean_prepared; logger -t suricata 'Configuration or rule validation failed'; return 1; fi
+prepared_digest=$(sha256sum "$candidate" | cut -d ' ' -f 1)
+prepared_config=$runtime/configs/$prepared_digest.yaml
+if [ -e "$prepared_config" ]; then
+[ "$(sha256sum "$prepared_config" | cut -d ' ' -f 1)" = "$prepared_digest" ] || { rm -f "$candidate"; return 1; }
+rm -f "$candidate"
+else mv "$candidate" "$prepared_config" || return 1; chmod 0400 "$prepared_config"; fi
+printf '%s\n' "$interfaces" > "$prepared_config.interfaces"
+printf '{"kind":"%s","serial":%s,"manifest_sha256":"%s","rules_count":%s,"expires":%s,"config_sha256":"%s"}\n' \
+ "$kind" "$serial" "$manifest_digest" "$loaded" "$expires" "$prepared_digest" > "$prepared_config.json"
+printf '%s\n' "$prepared_digest" > "$prepared_config.validated"
+: > "$prepared_config.inputs"
+for input in "$rule_dir/$rule_name" "$classification" "$reference" "$threshold"; do
+    printf '%s %s\n' "$(sha256sum "$input" | cut -d ' ' -f 1)" "$input" >> "$prepared_config.inputs"
+done
+}
+
+load_prepared() {
+suricata_paths
+prepared_config=$1
+case "$prepared_config" in "$runtime"/configs/*.yaml) ;; *) return 1;; esac
+prepared_digest=${prepared_config##*/}; prepared_digest=${prepared_digest%.yaml}
+[ "${#prepared_digest}" = 64 ] || return 1
+case "$prepared_digest" in *[!0-9a-f]*) return 1;; esac
+[ "$(cat "$prepared_config.validated" 2>/dev/null)" = "$prepared_digest" ] || return 1
+[ "$(sha256sum "$prepared_config" | cut -d ' ' -f 1)" = "$prepared_digest" ] || return 1
+[ "$(wc -l < "$prepared_config.inputs")" = 4 ] || return 1
+while read -r input_digest input_path; do
+    [ -f "$input_path" ] && [ ! -L "$input_path" ] && [ "$(sha256sum "$input_path" | cut -d ' ' -f 1)" = "$input_digest" ] || return 1
+done < "$prepared_config.inputs"
+interfaces='' bad_interface=0
+for iface in $(cat "$prepared_config.interfaces"); do collect_interface "$iface" || return 1; done
+[ "$bad_interface" = 0 ] && [ -n "$interfaces" ]
+}
+
+register_prepared() {
+if ! grep -qs " $log_dir tmpfs " /proc/mounts; then
+mkdir -p "$log_dir"
+mount -t tmpfs -o size=8m,mode=0700,nosuid,nodev,noexec suricata-log "$log_dir" || return 1
+fi
+rm -f "$runtime/.active.new"
+ln -s "$prepared_config" "$runtime/.active.new"
+mv -fT "$runtime/.active.new" "$runtime/active.yaml" || return 1
+procd_open_instance engine
+procd_set_param command "$libexec/launch" "$prepared_config" "$prepared_digest"
+procd_set_param env "SURICATA_ENGINE=$engine"
+procd_set_param respawn 3600 10 3
+procd_set_param stdout 1
+procd_set_param stderr 1
+procd_set_param term_timeout 20
+# shellcheck disable=SC2086
+procd_set_param netdev $interfaces
+procd_set_param file "$prepared_config" "$prepared_config.inputs"
+procd_close_instance
+procd_open_instance logs
+procd_set_param command "$libexec/log-maintain"
+procd_set_param env "SURICATA_LOG_DIR=$log_dir"
+procd_set_param respawn 3600 10 3
+procd_close_instance
+}
+
+start_service() {
+# Deliberate lifecycle commands resume automatic callbacks for this boot.
+[ "${action:-}" = trigger_reload ] || rm -f "${SURICATA_RUN_ROOT:-/tmp/suricata}/explicit-stop"
+prepare_config
+result=$?
+case "$result" in
+2) return 0 ;;
+0) register_prepared ;;
+*)
+# rc.common still publishes a service after start_service returns.
+# Retain a previously prepared instance instead of publishing an empty one.
+old=$(readlink -f "$runtime/active.yaml" 2>/dev/null)
+[ -n "$old" ] && load_prepared "$old" && register_prepared
+return 1 ;;
+esac
+}
+
+reload_service() {
+[ "${action:-}" = trigger_reload ] || rm -f "${SURICATA_RUN_ROOT:-/tmp/suricata}/explicit-stop"
+prepare_config
+result=$?
+case "$result" in
+2) stop; start ;;
+0) rc_procd register_prepared ;;
+*) logger -t suricata 'Reload rejected; existing process retained'; return 1 ;;
+esac
+}
+
+stop_internal() { procd_lock; stop; }
+
+trigger_reload() {
+    procd_lock
+    [ ! -e "${SURICATA_RUN_ROOT:-/tmp/suricata}/explicit-stop" ] || return 0
+    reload_service
+}
+
+prepare_rules() {
+    procd_lock
+    if [ "$1" = retained_builtin ]; then
+        suricata_paths
+        load_prepared "$runtime/configs/$2.yaml" || return 1
+        [ "$(jsonfilter -i "$prepared_config.json" -e '@.kind')" = builtin ] || return 1
+    else prepare_config "$1" "${2:-}" "${3:-fresh}" || return; fi
+    printf '%s\n' "$prepared_config"
+}
+apply_config() { procd_lock; load_prepared "$1" && rc_procd register_prepared; }
+activate() { procd_lock; suricata_paths; "$control" activate "$$" "$@"; }
+recover() { procd_lock; suricata_paths; "$control" recover "$1"; }
+guard_start() {
+    procd_lock
+    suricata_paths
+    service_name=${SURICATA_SERVICE_NAME:-suricata}
+    case "$service_name" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+    service_triggers() { :; }
+    procd_open_service "$service_name-rule-guard" "${SURICATA_INIT:-/etc/init.d/suricata}"
+    procd_open_instance guard
+    procd_set_param command "$control" guard "$1"
+    procd_set_param respawn 600 1 1
+    procd_set_param env "SURICATA_RUN_ROOT=$runtime" "SURICATA_CONFIG_DIR=$config_dir" \
+      "SURICATA_LIBEXEC=$libexec" "SURICATA_CONTROL=$control" "SURICATA_ENGINE=$engine" \
+      "SURICATA_INIT=${SURICATA_INIT:-/etc/init.d/suricata}" "SURICATA_SERVICE_NAME=$service_name" \
+      "SURICATA_UPDATE_STORE=${SURICATA_UPDATE_STORE:-/etc/suricata/rules-updates}" \
+      "SURICATA_UPDATE_RAM=${SURICATA_UPDATE_RAM:-/tmp/suricata-rules-update}" \
+      "SURICATA_UCI_NAME=${SURICATA_UCI_NAME:-suricata}" "SURICATA_UCI_DIR=${SURICATA_UCI_DIR:-/etc/config}" \
+      "SURICATA_LOG_DIR=$log_dir" "SURICATA_ACK_TIMEOUT=${SURICATA_ACK_TIMEOUT:-120}" \
+      "SURICATA_ACK_STABLE=${SURICATA_ACK_STABLE:-10}"
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param term_timeout 5
+    procd_close_instance
+    procd_close_service add
+}
+guard_stop() { procd_lock; procd_kill "${SURICATA_SERVICE_NAME:-suricata}-rule-guard"; }
+
+service_stopped() {
+suricata_paths
+if grep -qs "^suricata-log $log_dir tmpfs " /proc/mounts; then
+for attempt in 1 2 3 4 5; do
+umount "$log_dir" 2>/dev/null && return 0
+sleep 1
+done
+logger -t suricata 'Log mount still busy'
+fi
+}
+
+service_triggers() {
+procd_add_config_trigger 'config.change' "${SURICATA_UCI_NAME:-suricata}" "${SURICATA_INIT:-/etc/init.d/suricata}" trigger_reload
+procd_add_config_trigger 'config.change' network "${SURICATA_INIT:-/etc/init.d/suricata}" trigger_reload
+procd_add_raw_trigger 'interface.*' 5000 "${SURICATA_INIT:-/etc/init.d/suricata}" trigger_reload
+}

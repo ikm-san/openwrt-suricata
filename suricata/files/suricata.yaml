@@ -1,0 +1,66 @@
+%YAML 1.1
+---
+suricata-version: "8.0"
+default-log-dir: /tmp/suricata/log
+default-rule-path: /etc/suricata/rules
+rule-files:
+  - test.rules
+classification-file: /etc/suricata/classification.config
+reference-config-file: /etc/suricata/reference.config
+threshold-file: /etc/suricata/threshold.config
+runmode: workers
+max-pending-packets: 256
+mpm-algo: ac
+detect:
+  profile: low
+  sgh-mpm-caching: no
+flow:
+  memcap: 16mb
+  hash-size: 4096
+  prealloc: 1000
+stream:
+  memcap: 16mb
+  prealloc-sessions: 512
+  inline: no
+  reassembly:
+    memcap: 32mb
+    depth: 1mb
+defrag:
+  memcap: 4mb
+  hash-size: 1024
+  trackers: 1024
+host:
+  memcap: 2mb
+  hash-size: 1024
+  prealloc: 128
+stats:
+  enabled: yes
+  interval: 60
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve-%Y%m%d%H%M.json
+      rotate-interval: 60
+      types:
+        - alert:
+            payload: no
+            packet: no
+        - stats:
+            totals: yes
+            threads: no
+  - fast:
+      enabled: no
+  - stats:
+      enabled: no
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+unix-command:
+  enabled: no
+security:
+  limit-noproc: true
+  lua:
+    allow-rules: false

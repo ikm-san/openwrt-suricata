@@ -1,0 +1,14 @@
+{
+	"admin/services/suricata": {
+		"title": "Suricata IPS",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "suricata/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-suricata" ],
+			"uci": { "suricata_ips": true }
+		}
+	}
+}

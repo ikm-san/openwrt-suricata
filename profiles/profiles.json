@@ -1,0 +1,17 @@
+{
+  "default": {
+    "name": "IoT and Router",
+    "rules": 2970,
+    "drop_rules": 796,
+    "alert_rules": 2174,
+    "package_release": "0.2.3-1"
+  },
+  "extended": {
+    "name": "Extended",
+    "rules": 9798,
+    "drop_rules": 987,
+    "alert_rules": 8811,
+    "package_release": "0.2.3-2"
+  },
+  "fresh_install_enabled": false
+}

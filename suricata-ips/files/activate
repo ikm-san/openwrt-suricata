@@ -1,0 +1,141 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+. "${SURICATA_IPS_LIB:-/usr/libexec/suricata-ips}/common"
+require_running=0
+if [ "${1:-}" = --require-running ]; then require_running=1; shift; fi
+[ "$#" = 1 ] || exit 64
+gen=$(readlink -f "$1")
+case "$gen" in "$IPS_STORE"/generations/*) ;; *) exit 1;; esac
+[ -f "$gen/metadata.json" ] || exit 1
+case "${gen##*/}" in ""|*[!a-zA-Z0-9_-]*) exit 1;; esac
+old=$(readlink -f "$IPS_STORE/current" 2>/dev/null || true)
+enabled=$(uci -q get suricata_ips.main.enabled || true)
+[ ! -e "$IPS_RUN/stopped" ] || enabled=0
+[ "$require_running" = 0 ] || [ "$enabled" = 1 ] || exit 1
+mkdir -p "$IPS_RUN"
+mkdir "$IPS_RUN/activate.lock" || exit 1
+armed=0 committed=0 service_pid='' service_launching=0 interrupt_pending=0 operator_stopped=0
+bounded_service() {
+        limit=$1 operation=$2
+        service_launching=1
+        timeout -k 5 "$limit" /etc/init.d/suricata-ips "$operation" &
+        service_pid=$!
+        service_launching=0
+        [ "$interrupt_pending" = 0 ] || interrupted
+        service_rc=0
+        wait "$service_pid" || service_rc=$?
+        service_pid=''
+        return "$service_rc"
+}
+interrupted() {
+        if [ "$service_launching" = 1 ]; then interrupt_pending=1; return; fi
+        interrupt_pending=0
+        trap '' HUP INT TERM
+        if [ -n "$service_pid" ]; then
+                kill -TERM "$service_pid" 2>/dev/null || true
+                wait "$service_pid" 2>/dev/null || true
+                service_pid=''
+        fi
+        exit 143
+}
+switch_current() {
+        rm -f "$IPS_STORE/.current.new"
+        ln -s "$1" "$IPS_STORE/.current.new"
+        mv -fT "$IPS_STORE/.current.new" "$IPS_STORE/current"
+}
+stopped() {
+        engine_pid && return 1
+        queues=$(cat /proc/net/netfilter/nfnetlink_queue) || return 1
+        ! printf '%s\n' "$queues" | awk -v q="$IPS_QUEUE" '$1==q {found=1} END {exit !found}' || return 1
+        tables=$(nft list tables) || return 1
+        ! printf '%s\n' "$tables" | grep -qx "table inet $IPS_TABLE"
+}
+stop_owned() {
+        stop_rc=0
+        bounded_service 30 stop || stop_rc=$?
+        for attempt in $(seq 1 15); do
+                if stopped; then return 0; fi
+                sleep 1
+        done
+        logger -t suricata-ips "Inspection stop unconfirmed (status $stop_rc)"
+        return 1
+}
+start_owned() {
+        target=$1
+        # stop_owned has proved no owned engine, listener or queue remains.
+        # Remove our own stop marker before prepare; any new marker belongs
+        # to a later stop request, including when rc.common masks prepare failure.
+        rm -f "$IPS_RUN/stopped"
+        start_epoch=$(date +%s)
+        numeric "$start_epoch" || return 1
+        bounded_service 180 start || return 1
+        for attempt in $(seq 1 30); do
+                if [ -e "$IPS_RUN/stopped" ]; then operator_stopped=1; return 1; fi
+                observed=$(jsonfilter -i "$IPS_RUN/state.json" -e '@.state' 2>/dev/null || true)
+                checked=$(jsonfilter -i "$IPS_RUN/state.json" -e '@.checked' 2>/dev/null || true)
+                if [ "$observed" = active ] && numeric "$checked" &&
+                   [ "$checked" -ge "$start_epoch" ] &&
+                   [ "$(cat "$IPS_RUN/generation" 2>/dev/null)" = "$target" ] &&
+                   [ "$(readlink -f "$IPS_STORE/current")" = "$target" ] &&
+                   engine_pid; then return 0; fi
+                sleep 2
+        done
+        return 1
+}
+finish() {
+        result=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        if [ "$armed" = 1 ] && [ "$committed" = 0 ]; then
+                # Restore the pointer before any slow stop or validation work.
+                touch "$IPS_RUN/stopped"
+                rm -f "$IPS_RUN/activation-validated.json"
+                recovery_ok=1
+                remove_queue || recovery_ok=0
+                if [ -n "$old" ]; then switch_current "$old" || recovery_ok=0
+                else rm -f "$IPS_STORE/current" || recovery_ok=0; fi
+                if [ "$enabled" = 1 ]; then
+                        if stop_owned; then
+                                if [ -n "$old" ] && [ "$operator_stopped" = 0 ] && [ "$(uci -q get suricata_ips.main.enabled || true)" = 1 ]; then
+                                        start_owned "$old" || recovery_ok=0
+                                fi
+                        else recovery_ok=0; fi
+                fi
+                if [ "$recovery_ok" = 1 ]; then
+                        if [ "$operator_stopped" = 1 ] || [ "$(uci -q get suricata_ips.main.enabled || true)" != 1 ]; then
+                                logger -t suricata-ips 'Rule activation failed; previous selection restored and stop retained'
+                        else
+                                logger -t suricata-ips 'Rule activation failed; previous selection and service verified'
+                        fi
+                else
+                        remove_queue || true
+                        state recovery_failed
+                        logger -t suricata-ips 'Rule activation recovery failed; inspection requires attention'
+                fi
+                result=1
+        fi
+        rmdir "$IPS_RUN/activate.lock" 2>/dev/null || true
+        exit "$result"
+}
+trap finish EXIT
+trap interrupted HUP INT TERM
+armed=1
+rm -f "$IPS_RUN/activation-validated.json"
+[ "$enabled" != 1 ] || stop_owned
+switch_current "$gen"
+[ "$enabled" != 1 ] || start_owned "$gen"
+if [ "$require_running" = 1 ]; then
+        if [ -e "$IPS_RUN/stopped" ]; then operator_stopped=1; exit 1; fi
+        [ "$(uci -q get suricata_ips.main.enabled || true)" = 1 ] || exit 1
+fi
+if [ -n "$old" ] && [ "$old" != "$gen" ]; then
+        rm -f "$IPS_STORE/.previous.new"
+        ln -s "$old" "$IPS_STORE/.previous.new"
+        mv -fT "$IPS_STORE/.previous.new" "$IPS_STORE/previous"
+fi
+if [ "$enabled" = 1 ]; then
+        printf '{"generation":"%s","checked":%s}\n' "${gen##*/}" "$(date +%s)" > "$IPS_RUN/.activation-validated.new"
+        mv -f "$IPS_RUN/.activation-validated.new" "$IPS_RUN/activation-validated.json"
+fi
+committed=1

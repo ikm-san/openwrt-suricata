@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+[ "$#" -ge 2 ] || exit 64
+config=$1 expected=$2 old_identity=${3:-none} require_new=${4:-1}
+service=${SURICATA_SERVICE_NAME:-suricata}
+engine=${SURICATA_ENGINE:-/usr/bin/suricata}
+logs=${SURICATA_LOG_DIR:-${SURICATA_RUN_ROOT:-/tmp/suricata}/log}
+limit=${SURICATA_ACK_TIMEOUT:-120}
+stable=${SURICATA_ACK_STABLE:-10}
+case "$service" in ''|*[!a-zA-Z0-9_-]*) exit 64;; esac
+for n in "$expected" "$limit" "$stable"; do case "$n" in ''|*[!0-9]*) exit 64;; esac; done
+[ "$limit" -ge 1 ] && [ "$limit" -le 120 ] && [ "$stable" -le 10 ] || exit 64
+now() { cut -d . -f 1 /proc/uptime | cut -d ' ' -f 1; }
+ticks() { awk '{sub(/^.*\) /, ""); print $20}' "/proc/$1/stat" 2>/dev/null; }
+jget() { jsonfilter -i "$1" -e "$2" 2>/dev/null; }
+scratch=$(mktemp -d "${SURICATA_RUN_ROOT:-/tmp/suricata}/ack.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 143' TERM HUP INT
+digest=$(sha256sum "$config" | cut -d ' ' -f 1)
+deadline=$(($(now) + limit))
+identity='' token='' initial_line='' confirmed_at=0
+latest_stats() {
+    : > "$scratch/matches"
+    for eventfile in "$logs"/eve-*.json; do
+        [ -f "$eventfile" ] || continue
+        grep -F "$token" "$eventfile" | grep -F '"stats"' >> "$scratch/matches" || true
+    done
+    tail -n 1 "$scratch/matches" > "$scratch/stats"
+}
+while [ "$(now)" -le "$deadline" ]; do
+    ubus call service list "{\"name\":\"$service\"}" > "$scratch/service" 2>/dev/null || exit 1
+    running=$(jget "$scratch/service" "@[\"$service\"].instances.engine.running") || running=false
+    pid=$(jget "$scratch/service" "@[\"$service\"].instances.engine.pid") || pid=0
+    case "$pid" in ''|*[!0-9]*) exit 1;; esac
+    birth=$(ticks "$pid") || birth=''
+    if [ "$running" != true ] || [ -z "$birth" ]; then
+        [ -z "$identity" ] || exit 1
+        sleep 1; continue
+    fi
+    observed=$pid:$birth
+    if [ -n "$identity" ] && [ "$observed" != "$identity" ]; then exit 1; fi
+    tr '\000' '\n' < "/proc/$pid/cmdline" > "$scratch/command" 2>/dev/null || exit 1
+    if [ "$require_new" = 1 ] && [ "$observed" = "$old_identity" ]; then sleep 1; continue; fi
+    if ! grep -Fxq "$config" "$scratch/command"; then
+        [ -z "$identity" ] || exit 1
+        sleep 1; continue
+    fi
+    if [ "$(head -n 1 "$scratch/command")" != "$engine" ]; then
+        [ -z "$identity" ] && grep -Fxq "${SURICATA_LIBEXEC:-/usr/libexec/suricata}/launch" "$scratch/command" || exit 1
+        sleep 1; continue
+    fi
+    token=suricata-$digest-$pid-$birth
+    grep -Fxq "sensor-name=$token" "$scratch/command" || exit 1
+    if [ -z "$identity" ]; then
+        identity=$observed
+        latest_stats
+        initial_line=$(cat "$scratch/stats")
+    fi
+    latest_stats
+    line=$(cat "$scratch/stats")
+    if [ -n "$line" ] && [ "$line" != "$initial_line" ]; then
+        [ "$(jget "$scratch/stats" '@.event_type')" = stats ] || exit 1
+        [ "$(jget "$scratch/stats" '@.host')" = "$token" ] || exit 1
+        [ "$(jget "$scratch/stats" '@.stats.detect.engines[*].id')" = 0 ] || exit 1
+        [ "$(jget "$scratch/stats" '@.stats.detect.engines[0].rules_loaded')" = "$expected" ] || exit 1
+        [ "$(jget "$scratch/stats" '@.stats.detect.engines[0].rules_failed')" = 0 ] || exit 1
+        [ "$(jget "$scratch/stats" '@.stats.detect.engines[0].rules_skipped')" = 0 ] || exit 1
+        errors=$(jget "$scratch/stats" '@.stats.capture.errors') || errors=0
+        [ "$errors" = 0 ] || exit 1
+        [ "$confirmed_at" != 0 ] || confirmed_at=$(now)
+    fi
+    if [ "$confirmed_at" != 0 ] && [ "$(now)" -ge "$((confirmed_at + stable))" ]; then
+        printf '{"pid":%s,"start_ticks":%s,"config_sha256":"%s","rules_loaded":%s,"host":"%s"}\n' \
+          "$pid" "$birth" "$digest" "$expected" "$token"
+        exit 0
+    fi
+    sleep 1
+done
+exit 1
