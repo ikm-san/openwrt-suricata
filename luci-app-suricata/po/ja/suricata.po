@@ -306,3 +306,57 @@ msgstr "処理で絞り込む"
 
 msgid "All actions"
 msgstr "すべての処理"
+
+msgid "Detection active"
+msgstr "検知中"
+
+msgid "Matching traffic generates alerts. Signatures do not block traffic."
+msgstr "ルールに一致した通信を検知し、アラートを記録します。通信は遮断しません。"
+
+msgid "Active zones"
+msgstr "検査中のゾーン"
+
+msgid "Enable inspection"
+msgstr "通信の検査を有効にする"
+
+msgid "Inspection mode"
+msgstr "検査モード"
+
+msgid "IPS (block selected threats)"
+msgstr "IPS（指定した脅威を遮断）"
+
+msgid "IDS (alert only)"
+msgstr "IDS（検知のみ）"
+
+msgid "Main LAN"
+msgstr "メイン LAN"
+
+msgid "IoT"
+msgstr "IoT"
+
+msgid "AI"
+msgstr "AI"
+
+msgid "Guest"
+msgstr "ゲスト"
+
+msgid "Work"
+msgstr "仕事用"
+
+msgid "LAN zones"
+msgstr "LAN ゾーン"
+
+msgid "Only traffic between selected zones and the configured Internet interfaces is inspected. Other zones bypass Suricata. Firewall rules still apply."
+msgstr "選択したゾーンとインターネット側のインターフェース間の通信だけを検査します。他のゾーンでは検査を行いません。ファイアウォールのルールは引き続き適用されます。"
+
+msgid "Current interfaces"
+msgstr "現在のインターフェース"
+
+msgid "Select at least one zone."
+msgstr "ゾーンを 1 つ以上選択してください。"
+
+msgid "Deselect current interfaces before selecting zones."
+msgstr "ゾーンを指定する場合は「現在のインターフェース」の選択を解除してください。"
+
+msgid "Review unavailable zones before applying changes."
+msgstr "利用できないゾーンを確認してから設定を適用してください。"

@@ -25,7 +25,11 @@ append_lan_prefixes() {
 		home="$home,$prefix"
 	done
 }
-config_list_foreach main lan_interface append_lan_prefixes
+if [ -n "${IPS_LANS:-}" ]; then
+	for inside in $IPS_LANS; do append_lan_prefixes "$inside"; done
+else
+	config_list_foreach main lan_interface append_lan_prefixes
+fi
 SURICATA_RULE_DIR="$gen" SURICATA_RULE_NAME=suricata.rules \
  SURICATA_CLASSIFICATION="$gen/classification.config" SURICATA_REFERENCE="$gen/reference.config" \
  SURICATA_LOG_DIR="$logs" /usr/libexec/suricata/render-config "$home" 1 br-lan > "$config.new"

@@ -1,20 +1,14 @@
-# Compatibility for v0.2.3
+# Compatibility for v0.2.4
 
-| Item | Tested combination |
+| Item | Combination |
 | --- | --- |
-| Device | LN6001 Community RC2 |
-| OpenWrt base | `dad8b7a1014e362f79dc80c8f76438d6b224a28b` with Community changes |
+| Device | LN6001 OpenWrt Community Firmware 270101 |
+| Base | OpenWrt SNAPSHOT `396cb9911d3bb5602696c0963861c1ebc3672c72` with Community changes |
 | Target | `qualcommbe/ipq95xx` |
-| Package architecture | `aarch64_cortex-a53` |
+| Architecture | `aarch64_cortex-a53` |
 | Firewall | firewall4, nftables and NFQUEUE |
 | Packages | [Version table](../CHANGELOG.md) |
 
-Use matching kernel modules, libraries, LuCI and apk-tools v3.
-An architecture match alone is insufficient. Other targets, stock
-firmware and arbitrary snapshots have not been qualified.
-
-The four APKs were checked against the full RC2 package manifest and
-installed in an isolated test root using the other 398 package records.
-That check omitted service startup and device scripts. The firmware
-build was verified offline. Live update availability and sustained
-WAN throughput are outside those checks.
+The Community profile includes the four packages. Other systems need matching
+kernel modules, libraries, LuCI and apk-tools v3. The architecture alone does
+not establish compatibility. Test on your target before enabling inspection.

@@ -1,6 +1,6 @@
 # Suricata IPS for OpenWrt
 
-This source feed adds Suricata 8.0.8, a service for selected ET Open rules and a LuCI dashboard. The LN6001 Community RC2 full profile includes all four packages.
+This source feed adds Suricata 8.0.8, a service for selected ET Open rules and a LuCI dashboard. The LN6001 OpenWrt Community Firmware 270101 full profile includes all four packages.
 
 **Inspection is off on fresh installations.** Open **Services → Suricata IPS** to check interfaces, rule status and available memory before enabling it.
 
@@ -43,7 +43,7 @@ Use the standard [OpenWrt build guide](https://openwrt.org/docs/guide-developer/
 ## First use and verification
 
 1. Check the router clock and confirm internet access. Keep wired management available during the trial.
-2. Select the actual LAN and uplink networks. Include the logical tunnel uplink if the connection uses one.
+2. Choose LAN zones or individual interfaces and the uplink networks. Include the logical tunnel uplink if the connection uses one.
 3. Update the rules. Check the update result, rule count and available memory.
 4. Enable inspection only after verifying the interface scope. Check the reported inspection state and confirm that traffic still passes.
 5. If coverage is degraded or traffic fails, turn off inspection and review the status and recent events.

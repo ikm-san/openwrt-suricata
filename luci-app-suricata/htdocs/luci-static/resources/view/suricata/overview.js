@@ -48,6 +48,8 @@ function protection(status) {
 		return { state: 'error', title: _('Status unavailable'), detail: _('Protection could not be verified. Refresh the page or check the service.') };
 	if (!status.enabled)
 		return { state: 'stopped', title: _('Protection disabled'), detail: _('Suricata IPS is disabled in the saved configuration.') };
+	if (status.inspection_active === true && status.scope?.mode === 'ids' && status.rules_fresh === true)
+		return { state: 'active', title: _('Detection active'), detail: _('Matching traffic generates alerts. Signatures do not block traffic.') };
 	if (status.inspection_active === true && status.selected_protection_active === true && status.rules_fresh === true)
 		return { state: 'active', title: _('Selected-rule protection active'), detail: _('The current policy is inspecting traffic and can block its reviewed threat signatures.') };
 	if (status.inspection_active === true && status.rules_fresh !== true)
@@ -159,6 +161,8 @@ return view.extend({
 					? _('Configured routed LAN traffic and DNS requests to this router are inspected.')
 					: _('Inspection covers the configured routes between LAN and Internet interfaces.');
 		dom.content(this.scopeNode, [
+			scope.zones && this.status.inspection_active === true
+				? E('p', {}, [text(_('Active zones') + ': ' + scope.zones)]) : E('span'),
 			E('p', {}, [text(scopeText)]),
 			E('p', {}, [text(_('LAN interfaces') + ': ' + (scope.lan || '\u2014') + ' \u00b7 ' + _('Internet interfaces') + ': ' + (scope.uplinks || '\u2014'))]),
 			scope.client_ipv4 ? E('p', {}, [text(_('Restricted to IPv4 client') + ': ' + scope.client_ipv4 + '. ' + _('Other clients and IPv6 are outside this inspection scope.'))]) : E('span'),
@@ -263,9 +267,46 @@ return view.extend({
 		map.readonly = !this.canWrite;
 		var section = map.section(form.NamedSection, 'main', 'ips');
 		section.addremove = false;
-		var option = section.option(form.Flag, 'enabled', _('Enable IPS'), _('Inspect configured routed LAN Internet traffic and block the selected high-confidence signatures.'));
+		var option = section.option(form.Flag, 'enabled', _('Enable inspection'));
 		option.default = '0';
 		option.rmempty = false;
+		option = section.option(form.ListValue, 'inspection_mode', _('Inspection mode'));
+		option.value('ips', _('IPS (block selected threats)'));
+		option.value('ids', _('IDS (alert only)'));
+		option.default = 'ips';
+		option.rmempty = false;
+
+		var saved = L.toArray(uci.get('suricata_ips', 'main', 'lan_zone'));
+		var existing = L.toArray(uci.get('suricata_ips', 'main', 'lan_interface'));
+		var zones = Array.isArray(data[1]?.available_zones) ? data[1].available_zones : [];
+		var names = { lan: _('Main LAN'), ln_iot: _('IoT'), ln_ai: _('AI'), ln_guest: _('Guest'), ln_work: _('Work') };
+		option = section.option(form.MultiValue, 'lan_zone', _('LAN zones'),
+			_('Only traffic between selected zones and the configured Internet interfaces is inspected. Other zones bypass Suricata. Firewall rules still apply.'));
+		option.rmempty = false;
+		option.create = false;
+		if (!saved.length && existing.length)
+			option.value('@existing', _('Current interfaces') + ' (' + existing.join(', ') + ')');
+		for (var zone of new Set(zones.concat(saved))) {
+			if (/^[A-Za-z0-9_-]+$/.test(zone))
+				option.value(zone, (Object.hasOwn(names, zone) ? names[zone] + ' (' + zone + ')' : zone) +
+					(zones.includes(zone) ? '' : ' (' + _('Unavailable') + ')'));
+		}
+		option.cfgvalue = function() {
+			return saved.length ? saved : (existing.length ? ['@existing'] : []);
+		};
+		option.validate = function(sid, value) {
+			var items = L.toArray(value);
+			if (!items.length)
+				return _('Select at least one zone.');
+			if (items.includes('@existing'))
+				return items.length === 1 && existing.length > 0 || _('Deselect current interfaces before selecting zones.');
+			return items.every(z => zones.includes(z)) || _('Review unavailable zones before applying changes.');
+		};
+		option.write = function(sid, value) {
+			var items = L.toArray(value);
+			if (!items.includes('@existing'))
+				uci.set('suricata_ips', sid, 'lan_zone', items);
+		};
 		option = section.option(form.Flag, 'auto_update', _('Automatic signature updates'), _('Check for updated ET Open signatures approximately every 24 hours. Failed updates retain the previous rules.'));
 		option.default = '1';
 		option.rmempty = false;

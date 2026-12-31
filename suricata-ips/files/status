@@ -51,11 +51,31 @@ case "$gen" in
 esac
 protected=0
 [ "$active" = 1 ] && [ "$fresh" = 1 ] && protected=1
+if [ "$active" = 1 ] && [ "$(jsonfilter -i "$IPS_RUN/scope.json" -e '@.mode' 2>/dev/null)" = ids ]; then
+	protected=0
+	blocking=0
+fi
 coverage='Selected signatures on configured routed LAN/uplink paths'
 if [ "$active" = 1 ] && [ "$(jsonfilter -i "$IPS_RUN/scope.json" -e '@.inspect_router_dns' 2>/dev/null)" = 1 ]; then
 	coverage="$coverage and configured LAN DNS requests/replies to this router"
 fi
+# Return only selectable names. Do not grant LuCI access to firewall rules.
+. /lib/functions.sh
+list_zone() {
+	local name nets devices subnets
+	config_get name "$1" name
+	config_get nets "$1" network
+	config_get devices "$1" device
+	config_get subnets "$1" subnet
+	case "$name" in ''|wan|lnmesh|lnleaf|lnwire|lnvisit|*[!a-zA-Z0-9_-]*) return 0;; esac
+	[ -n "$nets" ] && [ -z "$devices$subnets" ] || return 0
+	json_add_string "" "$name"
+}
+config_load firewall
 json_init
+json_add_array available_zones
+config_foreach list_zone zone
+json_close_array
 json_add_boolean enabled "$enabled"
 json_add_boolean inspection_active "$active"
 json_add_boolean selected_protection_active "$protected"

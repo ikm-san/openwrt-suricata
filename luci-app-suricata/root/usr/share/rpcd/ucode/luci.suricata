@@ -61,6 +61,7 @@ function status() {
 	result.memory_available_kib = +(match(memory ?? '', /\nMemAvailable:\s+([0-9]+)/)?.[1] ?? 0);
 	let scope = parse(regular(RUN + '/scope.json', 4096));
 	result.scope = type(scope) == 'object' ? {
+		mode: scope.mode == "ids" ? "ids" : "ips", zones: text(scope.zones, 256),
 		lan: text(scope.lan, 256), uplinks: text(scope.uplinks, 256),
 		client_ipv4: text(scope.client_ipv4, 64), inspect_router_dns: scope.inspect_router_dns == 1
 	} : null;

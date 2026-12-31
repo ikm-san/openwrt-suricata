@@ -31,7 +31,7 @@ stop_service() {
 }
 reload_service() { stop; start; }
 service_triggers() {
-	procd_add_reload_trigger suricata_ips
+	procd_add_reload_trigger suricata_ips firewall
 	procd_add_raw_trigger 'interface.*' 5000 /etc/init.d/suricata-ips reload
 }
 update() { /usr/libexec/suricata-ips/update; }
