@@ -73,6 +73,23 @@ function protection(status) {
 		detail: (reasons[status.health] || _('Inspection is stopped, starting or bypassed. An enabled setting alone does not confirm protection.')) + ' ' + help };
 }
 
+function zoneStats(status) {
+	const zones = status.scope?.zones?.trim();
+	if (!zones || !queueSample(status)) return E('span');
+	const rows = status.zone_stats;
+	if (!Array.isArray(rows) || rows.map(r => r?.zone).join(' ') != zones ||
+	    rows.some(r => !Number.isSafeInteger(r.packets) || r.packets < 0 ||
+	        !Number.isSafeInteger(r.bytes) || r.bytes < 0))
+		return E('p', {}, [text(_('Zone statistics unavailable.'))]);
+	return E('div', {}, [
+		...rows.map(r => E('p', {}, [
+			E('strong', {}, [text(r.zone)]),
+			text(' · ' + _('Packets') + ' ' + count(r.packets) + ' · ' + _('Bytes') + ' ' + count(r.bytes))
+		])),
+		E('p', { 'class': 'cbi-value-description' }, [text(_('Both directions since the queue rules were installed. Counts traffic sent for inspection, including packets that may be dropped in the queue.'))])
+	]);
+}
+
 function queueSample(status) {
 	var q = status.queue;
 	if (!status.enabled || status.inspection_active !== true || status.unavailable || status.health === 'unavailable' || !q)
@@ -163,6 +180,7 @@ return view.extend({
 		dom.content(this.scopeNode, [
 			scope.zones && this.status.inspection_active === true
 				? E('p', {}, [text(_('Active zones') + ': ' + scope.zones)]) : E('span'),
+			zoneStats(this.status),
 			E('p', {}, [text(scopeText)]),
 			E('p', {}, [text(_('LAN interfaces') + ': ' + (scope.lan || '\u2014') + ' \u00b7 ' + _('Internet interfaces') + ': ' + (scope.uplinks || '\u2014'))]),
 			scope.client_ipv4 ? E('p', {}, [text(_('Restricted to IPv4 client') + ': ' + scope.client_ipv4 + '. ' + _('Other clients and IPv6 are outside this inspection scope.'))]) : E('span'),

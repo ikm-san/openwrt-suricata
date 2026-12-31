@@ -360,3 +360,15 @@ msgstr "ゾーンを指定する場合は「現在のインターフェース」
 
 msgid "Review unavailable zones before applying changes."
 msgstr "利用できないゾーンを確認してから設定を適用してください。"
+
+msgid "Zone statistics unavailable."
+msgstr "ゾーン別の統計を取得できません。"
+
+msgid "Packets"
+msgstr "パケット数"
+
+msgid "Bytes"
+msgstr "バイト数"
+
+msgid "Both directions since the queue rules were installed. Counts traffic sent for inspection, including packets that may be dropped in the queue."
+msgstr "検査ルールの適用後に送受信した検査対象の通信量です。キューで破棄されたパケットも含みます。"

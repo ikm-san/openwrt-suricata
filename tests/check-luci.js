@@ -51,3 +51,20 @@ assert.match(view.eventsNode.text, /match this filter/);
 view.paintEvents({ error: 'unavailable' });
 assert.match(view.eventsNode.text, /could not be read/);
 console.log('Queue parser, drop deltas, listener changes, unavailable status and recent event filters passed');
+
+const inet = { family:'inet',table:'suricata_ips',name:'zone_ln_iot',packets:998,bytes:410 };
+const ai = {...inet,name:'zone_ln_ai',packets:0,bytes:0};
+const records = [null, [], [inet], [inet, ai], [inet, inet, ai], [inet,{...ai,bytes:-1}],
+	[ai,{...inet,table:'other'}], [{...inet,packets:'0'},ai]];
+const stats = JSON.parse(execFileSync(process.env.UCODE || 'ucode', ['-e', parse +
+	'print(map(' + JSON.stringify(records.map(a => ({nftables:a?.map(counter=>({counter}))}))) +
+	', (s) => zone_sample(s, "ln_iot ln_ai")));']));
+assert.deepEqual(stats[3],[{zone:'ln_iot',packets:998,bytes:410},{zone:'ln_ai',packets:0,bytes:0}]);
+assert(stats.every((r,i)=>i==3 || r===null));
+const live = {...active,scope:{zones:'ln_iot ln_ai'},zone_stats:stats[3]};
+paint(live, 'active');
+assert.match(view.scopeNode.text, /ln_iot.*Packets 998.*Bytes 410.*ln_ai.*Packets 0/);
+paint({...live,zone_stats:null}, 'active');
+assert.match(view.scopeNode.text,/Zone statistics unavailable/);
+paint({...live,inspection_active:false}, 'warning');
+assert.doesNotMatch(view.scopeNode.text,/Packets 998/);

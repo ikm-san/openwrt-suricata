@@ -67,7 +67,7 @@ list_zone() {
 	config_get nets "$1" network
 	config_get devices "$1" device
 	config_get subnets "$1" subnet
-	case "$name" in ''|wan|lnmesh|lnleaf|lnwire|lnvisit|*[!a-zA-Z0-9_-]*) return 0;; esac
+	case "$name" in ''|wan|lnmesh|lnleaf|lnwire|lnvisit|lnsai|lnsiot|*[!a-zA-Z0-9_-]*) return 0;; esac
 	[ -n "$nets" ] && [ -z "$devices$subnets" ] || return 0
 	json_add_string "" "$name"
 }

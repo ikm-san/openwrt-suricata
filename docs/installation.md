@@ -1,6 +1,6 @@
 # Installing the four packages
 
-First read [compatibility](compatibility.md). If the full 270101 image is
+First read [compatibility](compatibility.md). If the full 270102 image is
 already installed, go to [configuration](configuration.md).
 
 Download the four APKs, `SHA256SUMS`, `public-key.pem`, `integration.pem` and

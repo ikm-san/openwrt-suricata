@@ -47,6 +47,26 @@ function queue_sample(data) {
 	}
 	return null;
 }
+// Match the current queue scope only. Do not report stale or incomplete
+// tables as zero traffic. DNS to the router is outside these routed totals.
+function zone_sample(data, zones) {
+	if (type(data?.nftables) != 'array' || type(zones) != 'string' || !length(trim(zones))) return null;
+	let rows = [];
+	for (let zone in split(trim(zones), /\s+/)) {
+		if (!match(zone, /^[a-zA-Z0-9_-]{1,32}$/)) return null;
+		let found = null;
+		for (let item in data.nftables) {
+			let c = item?.counter;
+			if (c?.family != 'inet' || c?.table != 'suricata_ips' || c?.name != 'zone_' + zone) continue;
+			if (found || type(c.packets) != 'int' || type(c.bytes) != 'int' ||
+			    c.packets < 0 || c.bytes < 0) return null;
+			found = { zone: zone, packets: c.packets, bytes: c.bytes };
+		}
+		if (!found) return null;
+		push(rows, found);
+	}
+	return rows;
+}
 function status() {
 	let result = fixed_command('timeout -k 1 3 /usr/libexec/suricata-ips/status 2>/dev/null', 16384);
 	if (type(result) != 'object') result = {
@@ -65,6 +85,9 @@ function status() {
 		lan: text(scope.lan, 256), uplinks: text(scope.uplinks, 256),
 		client_ipv4: text(scope.client_ipv4, 64), inspect_router_dns: scope.inspect_router_dns == 1
 	} : null;
+	result.zone_stats = result.queue && result.scope?.zones
+		? zone_sample(fixed_command('timeout -k 1 2 nft -j list counters table inet suricata_ips 2>/dev/null', 32768), result.scope.zones)
+		: null;
 	let update = parse(regular(STORE + '/update-status.json', 4096)) ?? {};
 	let job = fixed_command('timeout -k 1 3 /usr/libexec/suricata-ips/luci-update state 2>/dev/null', 4096);
 	let attempt = number(update.last_attempt);

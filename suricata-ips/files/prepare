@@ -9,7 +9,7 @@ config_get_bool enabled main enabled 0
 [ "$enabled" = 1 ] || exit 2
 # A missing selected zone must never fall back to br-lan. Retain explicit
 # interface lists for upgrades and installations without firewall zones.
-lan='' wan=''
+lan='' wan='' membership=''
 add_lan() {
 	safe_iface "$1" && [ -e "/sys/class/net/$1/ifindex" ] || return 1
 	case " $lan " in *" $1 "*) ;; *) lan="$lan $1";; esac
@@ -18,7 +18,12 @@ add_wan() {
 	local dev
 	safe_iface "$1" || return 1
 	network_get_device dev "$1" || return 0
-	safe_iface "$dev" && [ -e "/sys/class/net/$dev/ifindex" ] || return 0
+	add_wan_device "$dev"
+}
+add_wan_device() {
+	local dev="$1"
+	safe_iface "$dev" || return 1
+	[ -e "/sys/class/net/$dev/ifindex" ] || return 0
 	case " $lan " in *" $dev "*) return 1;; esac
 	case " $wan " in *" $dev "*) ;; *) wan="$wan $dev";; esac
 }
@@ -45,22 +50,35 @@ case "$mode" in ips|ids) ;; *) exit 1;; esac
 if [ -n "$zones" ]; then
 	case "$zones" in *[!a-zA-Z0-9_\ -]*) exit 1;; esac
 	for zone in $zones; do
-		case "$zone" in wan|lnmesh|lnleaf|lnwire|lnvisit) exit 1;; esac
+		case "$zone" in wan|lnmesh|lnleaf|lnwire|lnvisit|lnsai|lnsiot) exit 1;; esac
+		[ "${#zone}" -le 32 ] || exit 1
 		networks=$(zone_networks "$zone") || exit 1
 		case "$networks" in *[!a-zA-Z0-9_\ -]*) exit 1;; esac
 		for net in $networks; do
 			network_get_device device "$net" && add_lan "$device" || exit 1
+			# One kernel counter per zone, even with several LAN interfaces.
+			# Refuse ambiguous accounting instead of counting traffic twice.
+			case " $membership " in
+				*" $device=$zone "*) continue;;
+				*" $device="*) exit 1;;
+			esac
+			membership="$membership $device=$zone"
 		done
 	done
 else
 	config_list_foreach main lan_interface add_lan
 fi
 config_list_foreach main uplink_network add_wan
-# Include the live devices in the WAN zone, including dynamic tunnels.
 if [ -n "$zones" ]; then
-uplinks=$(zone_networks wan) || exit 1
-case "$uplinks" in *[!a-zA-Z0-9_\ -]*) exit 1;; esac
-for net in $uplinks; do add_wan "$net" || exit 1; done
+	uplinks=$(zone_networks wan) || exit 1
+	case "$uplinks" in *[!a-zA-Z0-9_\ -]*) exit 1;; esac
+	for net in $uplinks; do add_wan "$net" || exit 1; done
+	# netifd may attach a tunnel to the WAN zone only at runtime. Use
+	# the same interface snapshot as network_get_device() and fw4's zone key.
+	if __network_ifstatus live_uplinks '' "[@.up=true && @.data.zone='wan'].l3_device"; then
+		case "$live_uplinks" in *[!a-zA-Z0-9_.:\ -]*) exit 1;; esac
+		for uplink in $live_uplinks; do add_wan_device "$uplink" || exit 1; done
+	fi
 fi
 [ -n "$lan" ] && [ -n "$wan" ] || exit 1
 
@@ -200,12 +218,23 @@ fi
 {
 	printf 'add table inet %s { comment "suricata-ips-managed-v1"; }\n' "$IPS_TABLE"
 	printf 'add chain inet %s forward { type filter hook forward priority 100; policy accept; }\n' "$IPS_TABLE"
+	for zone in $zones; do
+		printf 'add counter inet %s zone_%s\n' "$IPS_TABLE" "$zone"
+	done
 	for inside in $lan; do
+		meter=''
+		for pair in $membership; do
+			if [ "${pair%%=*}" = "$inside" ]; then
+				meter="counter name \"zone_${pair#*=}\""
+				break
+			fi
+		done
+		[ -z "$zones" ] || [ -n "$meter" ] || exit 1
 		for outside in $wan; do
 			out_scope='' in_scope=''
 			[ -z "$client" ] || { out_scope="ip saddr $client"; in_scope="ip daddr $client"; }
-			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s counter queue num %s bypass\n' "$IPS_TABLE" "$inside" "$outside" "$out_scope" "$IPS_QUEUE"
-			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s counter queue num %s bypass\n' "$IPS_TABLE" "$outside" "$inside" "$in_scope" "$IPS_QUEUE"
+			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s %s counter queue num %s bypass\n' "$IPS_TABLE" "$inside" "$outside" "$out_scope" "$meter" "$IPS_QUEUE"
+			printf 'add rule inet %s forward iifname "%s" oifname "%s" %s %s counter queue num %s bypass\n' "$IPS_TABLE" "$outside" "$inside" "$in_scope" "$meter" "$IPS_QUEUE"
 		done
 	done
 	if [ "$inspect_router_dns" = 1 ]; then

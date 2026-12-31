@@ -1,5 +1,19 @@
 # Release history
 
+## v0.2.5
+
+LuCI shows how much traffic each selected LAN zone sends for inspection.
+The service includes active tunnels added to the WAN zone at runtime and
+rejects ambiguous assignments of one device to multiple selected zones.
+Existing individual interface selections remain supported.
+
+| Package | Version |
+| --- | --- |
+| suricata | 8.0.8-r1 |
+| suricata-ips | 0.2.5-r3 |
+| luci-app-suricata | 0.2.5-r1 |
+| luci-i18n-suricata-ja | 0.2.5-r1 |
+
 ## v0.2.4
 
 Choose firewall zones for inspection in LuCI. A router can now inspect IoT
